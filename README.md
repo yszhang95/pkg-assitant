@@ -66,21 +66,26 @@ export OPENAI_BASE_URL=https://...
 pkg-assistant skills                                      # list discoverable skills
 pkg-assistant hardware                                    # probe CPU/RAM/GPU
 
-pkg-assistant plan   --skill tred --input data/sample_input.hdf5
-pkg-assistant test   --skill tred --config configs/generated/config.yaml \
-                                  --input data/sample_input.hdf5
-pkg-assistant run    --skill tred --config configs/generated/config.yaml \
-                                  --input data/sample_input.hdf5
-pkg-assistant check  --skill tred --log workspace/logs/run.log
+pkg-assistant plan   --skill tred --input workspaces/data/tred/sample_input.hdf5
+pkg-assistant test   --skill tred --input workspaces/data/tred/sample_input.hdf5 \
+                                  --config workspaces/runs/tred/configs/generated/config.yaml
+pkg-assistant run    --skill tred --input workspaces/data/tred/sample_input.hdf5 \
+                                  --config workspaces/runs/tred/configs/generated/config.yaml
+pkg-assistant check  --skill tred --log workspaces/runs/tred/logs/run.log
 ```
+
+Output paths default to per-skill subdirs under `--workspace` (default
+`workspaces/`); pass `--output`, `--log`, `--config-out`, etc. to override.
+Input paths are user-supplied — `workspaces/data/<skill>/` is the suggested
+location, never required.
 
 `plan` writes:
 
 | File | Purpose |
 |---|---|
-| `configs/generated/config.yaml` | rendered package config |
-| `workspace/reports/resource_plan.json` | hardware + plan + expected events |
-| `workspace/reports/expected_events.json` | event IDs the run should produce |
+| `workspaces/runs/<skill>/configs/generated/config.yaml` | rendered package config |
+| `workspaces/runs/<skill>/reports/resource_plan.json` | hardware + plan + expected events |
+| `workspaces/runs/<skill>/reports/expected_events.json` | event IDs the run should produce |
 
 ### 2. Agent — interactive REPL
 
@@ -90,7 +95,7 @@ pkg-assistant chat
 
 Then talk to it:
 
-> Plan a TRED run on `data/sample_input.hdf5`, then test the largest event.
+> Plan a TRED run on `workspaces/data/tred/sample_input.hdf5`, then test the largest event.
 
 The agent will call `get_hardware` → `plan` → `test`, report what it did, and
 quote concrete numbers. Every tool call is JSON-validated; the agent cannot
@@ -98,13 +103,13 @@ pick a non-existent skill, edit a forbidden field, or apply a config change
 without your explicit "yes/apply/approve."
 
 Each session writes a JSONL transcript to
-`workspace/logs/agent/session-<timestamp>.jsonl` so every tool call and
+`workspaces/logs/agent/session-<timestamp>.jsonl` so every tool call and
 result is auditable.
 
 ### 3. Agent — one-shot
 
 ```bash
-pkg-assistant ask "What hardware do we have? Plan a TRED run on data/sample_input.hdf5."
+pkg-assistant ask "What hardware do we have? Plan a TRED run on workspaces/data/tred/sample_input.hdf5."
 ```
 
 ### Agent tool surface (9 tools)
@@ -192,7 +197,11 @@ src/pkg_assistant/
 skills/tred/                       # the actual TRED skill (manifest + helpers)
 agent_interface/skill_schema.json  # canonical JSON Schema for skill.yaml
 prompts/                           # (Phase 3+) prompt templates
-workspace/                         # gitignored runtime I/O
+workspaces/                        # gitignored, per-skill runtime tree
+├── packages/<skill>/              #   upstream source (e.g. TRED git checkout)
+├── data/<skill>/                  #   input data files (recommended location)
+├── runs/<skill>/                  #   logs, reports, tmp, configs/generated
+└── logs/agent/                    #   global chat-session transcripts
 tests/{core,skills,agent}/         # 60 tests, all offline (fake LLM client for agent)
 ```
 

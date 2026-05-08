@@ -56,12 +56,8 @@ class _FakeClient:
 @pytest.fixture
 def deps(tmp_path: Path) -> tools_mod.ToolDeps:
     ws = tmp_path / "ws"
-    cfg = tmp_path / "cfg"
-    (ws / "logs").mkdir(parents=True)
-    (ws / "reports").mkdir(parents=True)
-    (ws / "tmp").mkdir(parents=True)
-    cfg.mkdir(parents=True)
-    return tools_mod.ToolDeps(workspace=ws, config_dir=cfg)
+    ws.mkdir(parents=True)
+    return tools_mod.ToolDeps(workspace=ws)
 
 
 def test_loop_returns_assistant_text_when_no_tool_calls(deps):

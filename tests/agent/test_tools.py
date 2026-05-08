@@ -11,12 +11,8 @@ from pkg_assistant.agent.catalog import build as build_catalog
 @pytest.fixture
 def deps(tmp_path: Path) -> tools_mod.ToolDeps:
     workspace = tmp_path / "ws"
-    config_dir = tmp_path / "cfg"
-    (workspace / "logs").mkdir(parents=True)
-    (workspace / "reports").mkdir(parents=True)
-    (workspace / "tmp").mkdir(parents=True)
-    config_dir.mkdir(parents=True)
-    return tools_mod.ToolDeps(workspace=workspace, config_dir=config_dir)
+    workspace.mkdir(parents=True)
+    return tools_mod.ToolDeps(workspace=workspace)
 
 
 @pytest.fixture
@@ -67,15 +63,18 @@ def test_get_hardware(deps):
 
 
 def test_plan_writes_config_and_expected(deps, hdf5):
+    from pkg_assistant.core.utils.paths import runs_for
     out = tools_mod.dispatch("plan", {"skill": "tred", "input_path": str(hdf5)}, deps)
     assert out["ok"], out
     assert out["largest_event_id"] == "evt_1"
     assert Path(out["config_path"]).exists()
-    assert (deps.workspace / "reports/expected_events.json").exists()
+    paths = runs_for(deps.workspace, "tred")
+    assert (paths.reports / "expected_events.json").exists()
+    assert Path(out["config_path"]) == paths.configs / "config.yaml"
 
 
-def test_apply_suggestion_rejects_forbidden_field(deps):
-    cfg = deps.config_dir / "c.yaml"
+def test_apply_suggestion_rejects_forbidden_field(deps, tmp_path):
+    cfg = tmp_path / "c.yaml"
     cfg.write_text("runtime:\n  batch_size: 4\n  device: cpu\n")
     out = tools_mod.dispatch("apply_suggestion", {
         "skill": "tred",
@@ -87,8 +86,8 @@ def test_apply_suggestion_rejects_forbidden_field(deps):
     assert "secret_field" in out["error"] or "forbidden" in out["error"]
 
 
-def test_apply_suggestion_preview_when_unconfirmed(deps):
-    cfg = deps.config_dir / "c.yaml"
+def test_apply_suggestion_preview_when_unconfirmed(deps, tmp_path):
+    cfg = tmp_path / "c.yaml"
     cfg.write_text("runtime:\n  batch_size: 4\n  device: cpu\n")
     out = tools_mod.dispatch("apply_suggestion", {
         "skill": "tred",
@@ -103,8 +102,8 @@ def test_apply_suggestion_preview_when_unconfirmed(deps):
     assert "batch_size: 4" in cfg.read_text()
 
 
-def test_apply_suggestion_applies_when_confirmed(deps):
-    cfg = deps.config_dir / "c.yaml"
+def test_apply_suggestion_applies_when_confirmed(deps, tmp_path):
+    cfg = tmp_path / "c.yaml"
     cfg.write_text("runtime:\n  batch_size: 4\n  device: cpu\n")
     out = tools_mod.dispatch("apply_suggestion", {
         "skill": "tred",

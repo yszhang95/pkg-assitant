@@ -40,7 +40,11 @@ pkg-assistant
 │
 ├── agent_interface/skill_schema.json           # canonical JSON Schema (regenerated from pydantic)
 ├── prompts/                                    # (Phase 3) LLM prompts
-├── workspace/                                  # gitignored runtime I/O
+├── workspaces/                                 # gitignored, per-skill runtime tree
+│   ├── packages/<skill>/                       # upstream package source (e.g. TRED checkout)
+│   ├── data/<skill>/                           # input data (recommended location)
+│   ├── runs/<skill>/                           # logs, reports, tmp, configs/generated
+│   └── logs/agent/                             # global chat-session transcripts
 └── tests/{core,skills}/
 ```
 
@@ -92,15 +96,14 @@ A directory is a skill iff it contains a valid `skill.yaml`.
 ## Safety rules
 
 - **LLM must NEVER** run shell commands, touch the filesystem, generate
-  executable Python, or write paths outside `workspace/` and
-  `configs/generated/`.
+  executable Python, or write paths outside `workspaces/`.
 - **Allowed fields for LLM-suggested edits** are declared per skill in
   `skill.yaml -> config.allowed_fields`. The action validator
   (Phase 4) rejects edits to any other field.
 - **All LLM actions** flow through: schema validation → action validator
   → user approval → apply.
 - **Workspace restriction:** the runner never writes outside
-  `workspace/` or `configs/generated/`.
+  `workspaces/runs/<skill>/`.
 - **Retry order:** deterministic `retry_rules.yaml` is consulted first;
   the LLM is invoked only when no rule matches.
 
@@ -133,7 +136,7 @@ pkg-assistant check     --skill <name> --log <log>
 | 1 | Deterministic core + Skill format + TRED skill (probe, estimator, generator, runner, log parser, completion checker) |
 | 2 | `retry_rules.yaml` consumer + retry policy executor |
 | 3 | LLM failure analyzer (OpenAI gpt-5.4-nano default), structured JSON output |
-| 4 | Safety layer: action validation, approval flow, workspace enforcement |
+| 4 | Safety layer: action validation, approval flow, `workspaces/` enforcement |
 | 5 | Skill packaging polish: SKILL.md activation hints, tool_manifest.json |
 | 6 | Optional FastAPI layer + dashboard |
 

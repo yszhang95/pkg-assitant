@@ -22,11 +22,7 @@ htmlcov/
 *.swp
 
 # Runtime artifacts
-workspace/logs/
-workspace/reports/
-workspace/tmp/
-configs/generated/*.yaml
-!configs/generated/.gitkeep
+workspaces/
 
 # Local overrides
 .env

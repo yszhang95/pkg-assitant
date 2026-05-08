@@ -23,7 +23,7 @@ def _check_key() -> None:
 
 def _make_session(model: str | None, log: bool, workspace: Path) -> loop_mod.AgentSession:
     client = make_openai_client(model=model)
-    deps = ToolDeps(workspace=workspace, config_dir=Path("configs/generated"))
+    deps = ToolDeps(workspace=workspace)
     transcript = loop_mod.default_transcript_path(workspace) if log else None
     session = loop_mod.AgentSession(client=client, deps=deps, transcript_path=transcript)
     if transcript:
@@ -33,8 +33,8 @@ def _make_session(model: str | None, log: bool, workspace: Path) -> loop_mod.Age
 
 def chat(
     model: str | None = typer.Option(None, "--model", "-m", help="Override OPENAI_MODEL."),
-    log: bool = typer.Option(True, "--log/--no-log", help="Write a JSONL transcript to workspace/logs/agent/."),
-    workspace: Path = typer.Option(Path("workspace"), "--workspace"),
+    log: bool = typer.Option(True, "--log/--no-log", help="Write a JSONL transcript to workspaces/logs/agent/."),
+    workspace: Path = typer.Option(Path("workspaces"), "--workspace"),
 ) -> None:
     """Interactive REPL with the pkg-assistant agent."""
     _check_key()
@@ -64,7 +64,7 @@ def ask(
     message: str = typer.Argument(..., help="One-shot user message."),
     model: str | None = typer.Option(None, "--model", "-m"),
     log: bool = typer.Option(True, "--log/--no-log"),
-    workspace: Path = typer.Option(Path("workspace"), "--workspace"),
+    workspace: Path = typer.Option(Path("workspaces"), "--workspace"),
 ) -> None:
     """Send a single message, print the reply, exit."""
     _check_key()

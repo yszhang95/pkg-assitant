@@ -16,6 +16,7 @@ from pkg_assistant.core.safety.validator import (
     validate_suggestion,
 )
 from pkg_assistant.core.utils.json_io import read_json, write_json
+from pkg_assistant.core.utils.paths import runs_for
 from pkg_assistant.skills import loader as skill_loader
 
 from .catalog import CatalogEntry
@@ -25,9 +26,13 @@ from .catalog import CatalogEntry
 
 @dataclass
 class ToolDeps:
-    """Runtime dependencies a tool may need. Injected at session creation."""
+    """Runtime dependencies a tool may need. Injected at session creation.
+
+    ``workspace`` is the ``workspaces/`` root; per-skill paths
+    (``runs/<skill>/{logs,reports,tmp,configs/generated}``) are derived at
+    dispatch time via :func:`pkg_assistant.core.utils.paths.runs_for`.
+    """
     workspace: Path
-    config_dir: Path
 
 
 def _ok(**kw: Any) -> dict:
@@ -79,13 +84,15 @@ def _plan(deps: ToolDeps, args: dict) -> dict:
         base = yaml.safe_load(Path(base_path).read_text()) or {}
     try:
         sk = skill_loader.load(name)
+        paths = runs_for(deps.workspace, sk.name)
+        paths.ensure()
         hw = probe_hardware()
         manifest = sk.probe_inputs(input_path)
         plan = sk.estimate_resources(manifest, hw)
-        cfg_path = sk.render_config(plan, base, deps.config_dir / "config.yaml")
+        cfg_path = sk.render_config(plan, base, paths.configs / "config.yaml")
         expected = sk.expected_event_ids(manifest)
-        write_json(deps.workspace / "reports/expected_events.json", {"expected_event_ids": expected})
-        write_json(deps.workspace / "reports/resource_plan.json", {
+        write_json(paths.reports / "expected_events.json", {"expected_event_ids": expected})
+        write_json(paths.reports / "resource_plan.json", {
             "skill": sk.name, "plan": plan.model_dump(),
             "expected_event_ids": expected, "config": str(cfg_path),
         })
@@ -110,14 +117,17 @@ def _execute(
     name = args["skill"]
     config = Path(args["config_path"])
     input_path = Path(args["input_path"])
-    output = Path(args.get("output_path") or deps.workspace / f"tmp/{log_name}_output.npz")
-    log = Path(args.get("log_path") or deps.workspace / f"logs/{log_name}.log")
     event_id = args.get("event_id")
 
     try:
         sk = skill_loader.load(name)
     except KeyError as e:
         return _err(str(e))
+
+    paths = runs_for(deps.workspace, sk.name)
+    paths.ensure()
+    output = Path(args.get("output_path") or paths.tmp / f"{log_name}_output.npz")
+    log = Path(args.get("log_path") or paths.logs / f"{log_name}.log")
 
     cmd = sk.build_command(config, input_path, output, event_id=event_id)
     result = run_subprocess(cmd, log_path=log)
@@ -175,9 +185,10 @@ def _run(deps: ToolDeps, args: dict) -> dict:
 def _check(deps: ToolDeps, args: dict) -> dict:
     name = args["skill"]
     log_path = Path(args["log_path"])
-    expected_path = Path(args.get("expected_path") or deps.workspace / "reports/expected_events.json")
     try:
         sk = skill_loader.load(name)
+        paths = runs_for(deps.workspace, sk.name)
+        expected_path = Path(args.get("expected_path") or paths.reports / "expected_events.json")
         expected = read_json(expected_path).get("expected_event_ids", [])
         completed = sk.completed_event_ids(log_path)
     except Exception as e:
@@ -317,7 +328,7 @@ def build_tool_specs(catalog: list[CatalogEntry]) -> list[dict]:
            "Compare expected vs completed event IDs from a run log.",
            {"skill": _skill_param(),
             "log_path": {"type": "string"},
-            "expected_path": {"type": "string", "description": "Path to expected_events.json; defaults to workspace/reports/expected_events.json."}},
+            "expected_path": {"type": "string", "description": "Path to expected_events.json; defaults to workspaces/runs/<skill>/reports/expected_events.json."}},
            ["skill", "log_path"]),
         fn("diagnose",
            "Parse a log to extract error class, excerpts, and the retry rules + allowed fields for the skill. Use this to inform a fix proposal — do NOT call this to apply a fix.",
