@@ -1,0 +1,25 @@
+cuda_oom:
+  - op: scale
+    field: batch_size
+    factor: 0.5
+    min: 1
+  - op: set
+    field: precision
+    value: fp16
+
+cpu_memory:
+  - op: scale
+    field: num_workers
+    factor: 0.5
+    min: 1
+
+timeout:
+  - op: scale
+    field: timeout_s
+    factor: 2.0
+    max: 86400
+
+cuda_error:
+  - op: set
+    field: device
+    value: cpu

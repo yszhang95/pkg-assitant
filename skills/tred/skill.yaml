@@ -1,0 +1,40 @@
+schema_version: 1
+name: tred
+description: 3D LArTPC detector response simulator (HDF5 input, NPZ output, PyTorch).
+
+package:
+  upstream: https://github.com/yszhang95/tred
+  language: python
+
+input:
+  kind: hdf5
+  helper: scripts/probe_hdf5.py
+
+command:
+  template:
+    ["uv", "run", "tred", "-c", "{config}", "fullsim", "-i", "{input}", "-o", "{output}"]
+  event_flag: ["--event", "{event_id}"]
+
+config:
+  template: templates/config.yaml.j2
+  allowed_fields:
+    - batch_size
+    - precision
+    - num_workers
+    - gpu_memory_ratio
+    - timeout_s
+    - cache_size
+    - device
+
+estimation:
+  bytes_per_value: 4        # float32 voxels
+  feature_dim: 1
+  overhead_factor: 8.0      # PyTorch activations + scratch
+  max_batch_size: 4         # TRED targets ~1 event/GPU-second to GPU-minute
+
+log_patterns_file: log_patterns.yaml
+retry_rules_file: retry_rules.yaml
+
+completion:
+  source: log_pattern
+  pattern_name: tred_event_done

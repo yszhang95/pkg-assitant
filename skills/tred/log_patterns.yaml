@@ -1,0 +1,33 @@
+- name: cuda_oom
+  pattern: 'CUDA out of memory.*?(?:allocate (?P<alloc>\d+\.?\d*)\s*GiB)?'
+  error_class: cuda_oom
+  severity: error
+  captures: [alloc]
+
+- name: cuda_error
+  pattern: '(?:RuntimeError|CUDA error):\s*(?P<msg>.+)'
+  error_class: cuda_error
+  severity: error
+  captures: [msg]
+
+- name: cpu_oom
+  pattern: 'MemoryError|Cannot allocate memory'
+  error_class: cpu_memory
+  severity: error
+
+- name: timeout
+  pattern: '\[runner\] timeout exceeded'
+  error_class: timeout
+  severity: error
+
+- name: file_not_found
+  pattern: 'FileNotFoundError:\s*(?P<path>.+)'
+  error_class: file_not_found
+  severity: error
+  captures: [path]
+
+- name: tred_event_done
+  pattern: '(?i)event[\s_-]?(?P<event_id>[A-Za-z0-9_-]+)\s+(?:done|finished|completed|processed)'
+  error_class: progress
+  severity: info
+  captures: [event_id]

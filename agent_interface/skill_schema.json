@@ -1,0 +1,265 @@
+{
+  "$defs": {
+    "CommandSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "template": {
+          "description": "argv template; tokens may contain {config}, {input}, {output} placeholders.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Template",
+          "type": "array"
+        },
+        "event_flag": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "argv suffix appended for single-event test runs; may contain {event_id}.",
+          "title": "Event Flag"
+        }
+      },
+      "required": [
+        "template"
+      ],
+      "title": "CommandSpec",
+      "type": "object"
+    },
+    "CompletionSource": {
+      "enum": [
+        "log_pattern",
+        "helper"
+      ],
+      "title": "CompletionSource",
+      "type": "string"
+    },
+    "CompletionSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/CompletionSource",
+          "default": "log_pattern"
+        },
+        "pattern_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Required when source=log_pattern: the LogPattern whose 'event_id' capture lists completed events.",
+          "title": "Pattern Name"
+        },
+        "helper": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Required when source=helper: path to a helper that reads a log and emits {\"completed_event_ids\": [...]} JSON.",
+          "title": "Helper"
+        }
+      },
+      "title": "CompletionSpec",
+      "type": "object"
+    },
+    "ConfigSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "template": {
+          "description": "Path to a Jinja2 template, relative to skill dir.",
+          "title": "Template",
+          "type": "string"
+        },
+        "allowed_fields": {
+          "description": "Fields the LLM may suggest changes to. Anything else is rejected.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Fields",
+          "type": "array"
+        }
+      },
+      "required": [
+        "template",
+        "allowed_fields"
+      ],
+      "title": "ConfigSpec",
+      "type": "object"
+    },
+    "EstimationSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes_per_value": {
+          "default": 4,
+          "title": "Bytes Per Value",
+          "type": "integer"
+        },
+        "feature_dim": {
+          "default": 1,
+          "title": "Feature Dim",
+          "type": "integer"
+        },
+        "overhead_factor": {
+          "default": 1.0,
+          "title": "Overhead Factor",
+          "type": "number"
+        },
+        "max_batch_size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Batch Size"
+        },
+        "min_batch_size": {
+          "default": 1,
+          "title": "Min Batch Size",
+          "type": "integer"
+        }
+      },
+      "title": "EstimationSpec",
+      "type": "object"
+    },
+    "InputKind": {
+      "enum": [
+        "hdf5",
+        "directory",
+        "json",
+        "custom"
+      ],
+      "title": "InputKind",
+      "type": "string"
+    },
+    "InputSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/InputKind"
+        },
+        "helper": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Path (relative to skill dir) to a helper script that emits an InputManifest JSON. Required when no built-in probe covers the input kind.",
+          "title": "Helper"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "InputSpec",
+      "type": "object"
+    },
+    "PackageSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "upstream": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upstream"
+        },
+        "language": {
+          "default": "python",
+          "title": "Language",
+          "type": "string"
+        }
+      },
+      "title": "PackageSpec",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Validated contents of a skill.yaml file. Paths are not yet resolved.",
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "name": {
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "title": "Description",
+      "type": "string"
+    },
+    "package": {
+      "$ref": "#/$defs/PackageSpec"
+    },
+    "input": {
+      "$ref": "#/$defs/InputSpec"
+    },
+    "command": {
+      "$ref": "#/$defs/CommandSpec"
+    },
+    "config": {
+      "$ref": "#/$defs/ConfigSpec"
+    },
+    "estimation": {
+      "$ref": "#/$defs/EstimationSpec"
+    },
+    "log_patterns_file": {
+      "description": "Path to a YAML list of LogPattern dicts.",
+      "title": "Log Patterns File",
+      "type": "string"
+    },
+    "retry_rules_file": {
+      "description": "Path to retry rules YAML.",
+      "title": "Retry Rules File",
+      "type": "string"
+    },
+    "completion": {
+      "$ref": "#/$defs/CompletionSpec"
+    }
+  },
+  "required": [
+    "name",
+    "description",
+    "input",
+    "command",
+    "config",
+    "log_patterns_file",
+    "retry_rules_file",
+    "completion"
+  ],
+  "title": "SkillManifest",
+  "type": "object"
+}

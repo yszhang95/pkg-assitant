@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from pkg_assistant.core.completion.checker import check as completion_check
+from pkg_assistant.core.hardware.probe import probe_hardware
+from pkg_assistant.core.logs.parser import parse_log
+from pkg_assistant.core.planning.retry_policy import apply_for_error_class
+from pkg_assistant.core.runtime.runner import run as run_subprocess
+from pkg_assistant.core.safety.validator import (
+    Suggestion,
+    ValidationError,
+    validate_suggestion,
+)
+from pkg_assistant.core.utils.json_io import read_json, write_json
+from pkg_assistant.skills import loader as skill_loader
+
+from .catalog import CatalogEntry
+
+
+# ---------------------------------------------------------------- tool impls
+
+@dataclass
+class ToolDeps:
+    """Runtime dependencies a tool may need. Injected at session creation."""
+    workspace: Path
+    config_dir: Path
+
+
+def _ok(**kw: Any) -> dict:
+    return {"ok": True, **kw}
+
+
+def _err(msg: str, **kw: Any) -> dict:
+    return {"ok": False, "error": msg, **kw}
+
+
+def _list_skills(_: ToolDeps, _args: dict) -> dict:
+    names = skill_loader.available()
+    out = []
+    for n in names:
+        sk = skill_loader.load(n)
+        out.append({"name": sk.name, "description": sk.manifest.description})
+    return _ok(skills=out)
+
+
+def _describe_skill(_: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    try:
+        sk = skill_loader.load(name)
+    except KeyError as e:
+        return _err(str(e))
+    return _ok(
+        name=sk.name,
+        description=sk.manifest.description,
+        package=sk.manifest.package.model_dump(),
+        input_kind=sk.manifest.input.kind.value,
+        command_template=sk.manifest.command.template,
+        allowed_fields=sorted(sk.allowed_config_fields),
+        estimation=sk.manifest.estimation.model_dump(),
+        skill_md=(sk.skill_dir / "SKILL.md").read_text() if (sk.skill_dir / "SKILL.md").exists() else "",
+    )
+
+
+def _get_hardware(_: ToolDeps, _args: dict) -> dict:
+    return _ok(hardware=probe_hardware().model_dump())
+
+
+def _plan(deps: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    input_path = Path(args["input_path"])
+    base_path = args.get("base_config_path")
+    base = {}
+    if base_path:
+        import yaml
+        base = yaml.safe_load(Path(base_path).read_text()) or {}
+    try:
+        sk = skill_loader.load(name)
+        hw = probe_hardware()
+        manifest = sk.probe_inputs(input_path)
+        plan = sk.estimate_resources(manifest, hw)
+        cfg_path = sk.render_config(plan, base, deps.config_dir / "config.yaml")
+        expected = sk.expected_event_ids(manifest)
+        write_json(deps.workspace / "reports/expected_events.json", {"expected_event_ids": expected})
+        write_json(deps.workspace / "reports/resource_plan.json", {
+            "skill": sk.name, "plan": plan.model_dump(),
+            "expected_event_ids": expected, "config": str(cfg_path),
+        })
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+    return _ok(
+        config_path=str(cfg_path),
+        plan=plan.model_dump(),
+        largest_event_id=manifest.largest_event.event_id,
+        largest_event_size=manifest.largest_event.size_metric,
+        n_events=len(manifest.events),
+        expected_event_ids=expected,
+    )
+
+
+def _execute(
+    deps: ToolDeps,
+    args: dict,
+    log_name: str,
+) -> dict:
+    """Shared body for `test` and `run`. Auto-retries once on known error."""
+    name = args["skill"]
+    config = Path(args["config_path"])
+    input_path = Path(args["input_path"])
+    output = Path(args.get("output_path") or deps.workspace / f"tmp/{log_name}_output.npz")
+    log = Path(args.get("log_path") or deps.workspace / f"logs/{log_name}.log")
+    event_id = args.get("event_id")
+
+    try:
+        sk = skill_loader.load(name)
+    except KeyError as e:
+        return _err(str(e))
+
+    cmd = sk.build_command(config, input_path, output, event_id=event_id)
+    result = run_subprocess(cmd, log_path=log)
+    attempts = [{"return_code": result.return_code, "duration_s": result.duration_s, "log": str(log)}]
+    if result.success:
+        return _ok(success=True, attempts=attempts, log_path=str(log))
+
+    # Parse log, look up retry rule, try once more.
+    report = parse_log(log, sk.log_patterns())
+    error_class = report.first_error_class
+    retried = False
+    if error_class:
+        rules = sk.retry_rules()
+        import yaml
+        # Read base config so we can mutate + re-render.
+        base = yaml.safe_load(config.read_text()) or {}
+        # The plan that produced the current config isn't directly persisted in
+        # the config file (template hides it); the retry policy mutates a fresh
+        # plan we synthesize from the runtime block.
+        from pkg_assistant.skills.schemas import ResourcePlan
+        try:
+            current_plan = ResourcePlan.model_validate(base.get("runtime", {}))
+        except Exception:
+            current_plan = ResourcePlan()
+        new_plan = apply_for_error_class(current_plan, error_class, rules)
+        if new_plan is not None:
+            sk.render_config(new_plan, base.get("runtime", {}) and {}, config)
+            retry_log = log.with_name(log.stem + ".retry.log")
+            cmd2 = sk.build_command(config, input_path, output, event_id=event_id)
+            result2 = run_subprocess(cmd2, log_path=retry_log)
+            attempts.append({"return_code": result2.return_code, "duration_s": result2.duration_s, "log": str(retry_log), "rule_applied": error_class})
+            retried = True
+            if result2.success:
+                return _ok(success=True, attempts=attempts, log_path=str(retry_log))
+            log = retry_log
+
+    return _ok(
+        success=False,
+        attempts=attempts,
+        log_path=str(log),
+        error_class=error_class,
+        retry_applied=retried,
+        error_excerpt=[m.line for m in report.matches if m.severity == "error"][:5],
+    )
+
+
+def _test(deps: ToolDeps, args: dict) -> dict:
+    return _execute(deps, args, log_name="test")
+
+
+def _run(deps: ToolDeps, args: dict) -> dict:
+    return _execute(deps, args, log_name="run")
+
+
+def _check(deps: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    log_path = Path(args["log_path"])
+    expected_path = Path(args.get("expected_path") or deps.workspace / "reports/expected_events.json")
+    try:
+        sk = skill_loader.load(name)
+        expected = read_json(expected_path).get("expected_event_ids", [])
+        completed = sk.completed_event_ids(log_path)
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+    report = completion_check(expected, completed)
+    return _ok(
+        all_complete=report.all_complete,
+        n_expected=len(expected),
+        n_completed=len(completed),
+        missing=report.missing[:50],
+        unexpected=report.unexpected[:50],
+    )
+
+
+def _diagnose(deps: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    log_path = Path(args["log_path"])
+    try:
+        sk = skill_loader.load(name)
+        report = parse_log(log_path, sk.log_patterns())
+        rules = sk.retry_rules()
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+    err_class = report.first_error_class
+    excerpt = [m.line for m in report.matches if m.severity == "error"][:10]
+    return _ok(
+        error_class=err_class,
+        rule_for_error_class=rules.get(err_class) if err_class else None,
+        all_retry_rules=rules,
+        allowed_fields=sorted(sk.allowed_config_fields),
+        error_excerpt=excerpt,
+        full_log_path=str(log_path),
+    )
+
+
+def _apply_suggestion(deps: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    config_path = Path(args["config_path"])
+    edits = args.get("edits") or []
+    reason = args.get("reason", "")
+    confirmed = bool(args.get("confirmed", False))
+
+    try:
+        sk = skill_loader.load(name)
+        suggestion = Suggestion(reason=reason, edits=edits)
+        validate_suggestion(suggestion, sk.allowed_config_fields)
+    except ValidationError as e:
+        return _err(f"validation failed: {e}")
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+
+    if not confirmed:
+        return _ok(
+            applied=False,
+            requires_approval=True,
+            preview={"reason": reason, "edits": [e.model_dump() for e in suggestion.edits], "config": str(config_path)},
+            note="set confirmed=true after the user explicitly approves",
+        )
+
+    # Apply: read the existing config, mutate runtime fields, re-render via the skill template.
+    import yaml
+    from pkg_assistant.skills.schemas import ResourcePlan
+    base = yaml.safe_load(config_path.read_text()) or {}
+    runtime = dict(base.get("runtime") or {})
+    for edit in suggestion.edits:
+        runtime[edit.field] = edit.value
+    try:
+        plan = ResourcePlan.model_validate(runtime)
+    except Exception as e:
+        return _err(f"invalid plan after edits: {e}")
+    sk.render_config(plan, {}, config_path)
+    return _ok(applied=True, edits=[e.model_dump() for e in suggestion.edits], config_path=str(config_path))
+
+
+# ----------------------------------------------------------- tool registry
+
+DISPATCH: dict[str, Callable[[ToolDeps, dict], dict]] = {
+    "list_skills": _list_skills,
+    "describe_skill": _describe_skill,
+    "get_hardware": _get_hardware,
+    "plan": _plan,
+    "test": _test,
+    "run": _run,
+    "check": _check,
+    "diagnose": _diagnose,
+    "apply_suggestion": _apply_suggestion,
+}
+
+
+def build_tool_specs(catalog: list[CatalogEntry]) -> list[dict]:
+    """OpenAI function-calling tool definitions; skill enum baked from catalog."""
+    skill_enum = [e.name for e in catalog] or ["__none__"]
+
+    def _skill_param() -> dict:
+        return {"type": "string", "enum": skill_enum, "description": "Name of the skill to operate on."}
+
+    def fn(name: str, description: str, props: dict, required: list[str]) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": props,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    return [
+        fn("list_skills", "List all discoverable skills with their descriptions.", {}, []),
+        fn("describe_skill", "Return a skill's full SKILL.md plus its allowed_fields, command template, and estimation params.",
+           {"skill": _skill_param()}, ["skill"]),
+        fn("get_hardware", "Probe and return the local hardware (CPUs, RAM, GPUs).", {}, []),
+        fn("plan",
+           "Probe the input file and hardware, estimate resources, and render a config.yaml. Returns the path to the config and the plan.",
+           {"skill": _skill_param(),
+            "input_path": {"type": "string", "description": "Path to the package's input file."},
+            "base_config_path": {"type": "string", "description": "Optional YAML to merge into the rendered config."}},
+           ["skill", "input_path"]),
+        fn("test",
+           "Run the package on a single event (largest by default). Auto-retries once if the failure matches a known retry rule. Returns success flag and per-attempt results.",
+           {"skill": _skill_param(),
+            "config_path": {"type": "string"},
+            "input_path": {"type": "string"},
+            "event_id": {"type": "string", "description": "Specific event to run; omit for largest."}},
+           ["skill", "config_path", "input_path"]),
+        fn("run",
+           "Run the full job. Auto-retries once on known errors.",
+           {"skill": _skill_param(),
+            "config_path": {"type": "string"},
+            "input_path": {"type": "string"}},
+           ["skill", "config_path", "input_path"]),
+        fn("check",
+           "Compare expected vs completed event IDs from a run log.",
+           {"skill": _skill_param(),
+            "log_path": {"type": "string"},
+            "expected_path": {"type": "string", "description": "Path to expected_events.json; defaults to workspace/reports/expected_events.json."}},
+           ["skill", "log_path"]),
+        fn("diagnose",
+           "Parse a log to extract error class, excerpts, and the retry rules + allowed fields for the skill. Use this to inform a fix proposal — do NOT call this to apply a fix.",
+           {"skill": _skill_param(),
+            "log_path": {"type": "string"}},
+           ["skill", "log_path"]),
+        fn("apply_suggestion",
+           "Apply field edits to a config. Always call first with confirmed=false to preview; only set confirmed=true after the user explicitly approves the edits.",
+           {"skill": _skill_param(),
+            "config_path": {"type": "string"},
+            "reason": {"type": "string"},
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "field": {"type": "string", "description": "Must be in the skill's allowed_fields."},
+                        "value": {},
+                    },
+                    "required": ["field", "value"],
+                    "additionalProperties": False,
+                },
+            },
+            "confirmed": {"type": "boolean", "default": False}},
+           ["skill", "config_path", "edits"]),
+    ]
+
+
+def dispatch(name: str, args: dict, deps: ToolDeps) -> dict:
+    impl = DISPATCH.get(name)
+    if impl is None:
+        return _err(f"unknown tool: {name}")
+    try:
+        return impl(deps, args)
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+
+
+def to_tool_message(content: dict) -> str:
+    """Serialize a tool result to the string OpenAI expects in tool messages."""
+    return json.dumps(content, default=str)
