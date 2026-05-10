@@ -7,8 +7,9 @@ strikes again" doesn't silently regress them:
   - Noise CLI in electrons → YAML in ke⁻ (divide by 1000).
   - Field names match TRED's `config.get(...)` keys exactly
     (`uncorr_noise`, `thres_noise`, `reset_noise`).
-  - convo_o_shape ≥ chunk_shape + response.shape - 1 (linear convo)
-    AND 5-smooth AND divisible by lacing.
+  - convo_o_shape ≥ per-lane linear-convo target AND 5-smooth.
+    (The old `convo_o_shape % lacing == 0` constraint was removed
+    upstream and is no longer enforced.)
   - chunksum_i_shape divides chunk_shape and convo_o_shape.
   - .npy response is rejected with a clear message.
   - Generated YAML validates with validate_shapes.py.
@@ -157,12 +158,14 @@ def test_noise_field_names_match_tred(synth_inputs, tmp_path: Path):
 
 def test_convo_o_shape_meets_interlaced_convo_bound(synth_inputs, tmp_path: Path):
     """convo_o_shape is the per-lane FFT size (NOT lacing × per-lane).
-    Minimum for linear convolution per axis:
+    Minimum for linear convolution per axis (`tred.convo.dft_shape`):
       per_lane_min[i] = chunk[i]//lacing[i] + response[i]//lacing[i] - 1
-    convo_o_shape[i] is rounded up to the smallest cuFFT-friendly size
-    divisible by lacing[i].  For nimperpix=10, npixpersuper=4, response (90,90,1400):
-      spatial: per_lane_min=12, cost_optimal_smooth(12, 10) = 20
-      time   : per_lane_min=1431, cost_optimal_smooth(1431, 1) = 1536"""
+    convo_o_shape[i] is rounded up to the cuFFT-cost-optimal 5-smooth
+    integer (no lacing-divisibility constraint — that was removed
+    upstream).  For nimperpix=10, npixpersuper=4, response raw (45,45,1400) →
+    effective (90,90,1400):
+      spatial: per_lane_min=12, cost_optimal_smooth(12) = 12 (=2²·3)
+      time   : per_lane_min=1431, cost_optimal_smooth(1431) = 1536 (=2^9·3)"""
     inp, resp = synth_inputs
     out = tmp_path / "config.yaml"
     _run([
@@ -186,11 +189,9 @@ def test_convo_o_shape_meets_interlaced_convo_bound(synth_inputs, tmp_path: Path
             f"convo_o_shape[{i}]={convo[i]} < per-lane "
             f"linear-convo bound {per_lane_min}"
         )
-    # spatial axes must be divisible by lacing (TRED's _validate_shapes)
-    assert convo[0] % nimperpix == 0 and convo[1] % nimperpix == 0
-    # cost_optimal_smooth(12, 10) = 20 (=2²·5, smallest 5-smooth multiple
-    # of 10 ≥ 12); cost_optimal_smooth(1431, 1) = 1536 (=2^9·3).
-    assert convo == [20, 20, 1536]
+    # cost_optimal_smooth(12) = 12 (=2²·3, cost=13.2 < 16 for pure 2^4);
+    # cost_optimal_smooth(1431) = 1536 (=2^9·3).
+    assert convo == [12, 12, 1536]
 
 
 def test_convo_o_shape_satisfies_smoothness_rule(synth_inputs, tmp_path: Path):
@@ -313,8 +314,9 @@ def test_batch_scheme_tuned_to_budget(tmp_path: Path):
     resp = _make_response_npz(tmp_path / "response.npz")
     out = tmp_path / "config.yaml"
     rep = tmp_path / "report.json"
-    # Tight budget — 200 MB — forces convo tuning: convo peak = b1 × prod(convo_o_shape) × 32 B.
-    # At default b1=50 and convo_o_shape=[20,20,1536]: 50×20×20×1536×32 ≈ 0.93 GB >> 0.17 GB.
+    # Tight budget — 200 MB — forces convo tuning: convo peak = b1 × prod(convo_o_shape) × 64 B
+    # (4× complex128 buffers at the FFT product step). At default b1=50 and
+    # convo_o_shape=[12,12,1536]: 50×12×12×1536×64 ≈ 0.66 GB ≫ 0.17 GB.
     _run([
         sys.executable, str(HELPER),
         "--in", str(inp), "--out", str(out),

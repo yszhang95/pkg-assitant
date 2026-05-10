@@ -36,12 +36,11 @@ command:
 config:
   template: templates/config.yaml.j2
   allowed_fields:
-    # Engine-only knobs (live in 'runtime:' block, NOT read by TRED).
-    # Mutated by the engine's retry logic; do NOT suggest these for OOM.
-    - num_workers
-    - gpu_memory_ratio
-    - timeout_s
-    - cache_size
+    # `device` is the only ResourcePlan field TRED actually reads
+    # (top-level mirror at templates/config.yaml.j2). Other engine
+    # knobs (batch_size, num_workers, gpu_memory_ratio, timeout_s,
+    # cache_size, precision) are NOT in allowed_fields because TRED
+    # ignores them; they live only in the engine's resource_plan.json.
     - device
     # TRED top-level YAML fields (read by tred.plots.graph_effq.fullsim).
     # OOM: reduce batch_scheme. Shapes: see _validate_shapes constraints.

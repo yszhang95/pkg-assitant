@@ -8,13 +8,14 @@ guessing needed.
 
 What the recommender derives (instead of leaving to the LLM):
 
-  * `convo_o_shape` — sized for FFT-based linear convolution
-    (`chunk_shape + response.shape - 1` per axis, rounded up to the next
-    5-smooth integer divisible by `lacing` = (nimperpix, nimperpix, 1)).
-    A picked-from-thin-air value like `[4, 4, 2048]` either fails
-    `_validate_shapes` (when nimperpix=10, 4 % 10 ≠ 0) or yields a
-    circular convolution and wrong physics. The user must NOT have to
-    figure this out.
+  * `convo_o_shape` — per-lane FFT size, sized for linear convolution
+    via `dft_shape(signal//lacing, response//lacing)` =
+    `(npixpersuper + response.shape//lacing - 1)` per axis, rounded up
+    to the cuFFT-cost-optimal 5-smooth integer (no lacing-divisibility
+    constraint — that was removed from upstream
+    `tred.plots.graph_effq._validate_shapes`). A picked-from-thin-air
+    value smaller than the per-lane target yields circular convolution
+    and wrong physics; the user must NOT have to figure this out.
   * `chunksum_i_shape` — gcd-driven divisor of both `chunk_shape` and
     `convo_o_shape` per axis (largest valid divisor; smaller values
     only help if memory binds). Always satisfies the divisibility
@@ -281,22 +282,19 @@ def detect_gpu_bytes() -> tuple[int | None, str | None]:
 # Per the user's rule, cuFFT-friendly sizes are of the form
 # ``2^N · 3^M · 5^L · 7^K`` with M, L, K ∈ {0, 1} (so the odd factor is
 # one of {1, 3, 5, 7, 15, 21, 35, 105}; only N can grow). Among
-# candidates ≥ target (and optionally divisible by ``divisor``), we
-# minimise an empirical cuFFT cost
+# candidates ≥ target, we minimise an empirical cuFFT cost
 #
 #     cost(size) = size · (1 + 0.1·M + 0.15·L + 0.2·K)
 #
 # which penalises 3, 5, 7 factors progressively. This reproduces the
 # user's preferences:
-#   * target=120, no divisor: 128 = 2^7 wins (cost=128) over 120
-#     = 2³·3·5 (cost=150) and 140 = 2²·5·7 (cost=189).
-#   * target=1431, no divisor: 1536 = 2^9·3 (cost≈1690) wins over 2048
-#     = 2^11 (cost=2048) and 1792 = 2^8·7 (cost≈2150).
-#   * target=120, divisor=10 (lacing): pure 2^N is never divisible by 10,
-#     so the cost-min divisible-by-10 candidate is 120 itself
-#     (cost=150). 128 would beat it on cost but violates the lacing
-#     constraint. Reported in the header as "cost-optimal if lacing
-#     relaxed".
+#   * target=120: 128 = 2^7 wins (cost=128) over 120 = 2³·3·5
+#     (cost=150) and 140 = 2²·5·7 (cost=189).
+#   * target=1431: 1536 = 2^9·3 (cost≈1690) wins over 2048 = 2^11
+#     (cost=2048) and 1792 = 2^8·7 (cost≈2150).
+# The `divisor` argument exists for future schemas that may need a
+# divisibility constraint, but TRED no longer requires
+# `convo_o_shape % lacing == 0`, so all current callers pass divisor=1.
 
 CUFFT_COST_M = 0.10
 CUFFT_COST_L = 0.15
@@ -463,8 +461,7 @@ def derive_shapes(
     ntickperslice: int = em.TRED_NTICKPERSLICE,
 ) -> dict[str, Any]:
     """Compute convo_o_shape, chunksum_i_shape, chunksum_readout_shape for
-    a TRED ``LacedConvo`` setup, with FFT-friendly + divisibility
-    constraints.
+    a TRED ``LacedConvo`` setup, with FFT-friendly sizing.
 
     ``convo_o_shape`` is the **per-lane** FFT target: after
     de-interlacing, ``interlaced_symm_v2`` zero-pads each lane's signal
@@ -474,17 +471,16 @@ def derive_shapes(
         per_lane_target[i] = chunk_shape[i] / lacing[i]
                            + response.shape[i] / lacing[i] - 1
 
-    Round each axis up to the smallest cuFFT-friendly size (2^N·3^M·5^L·7^K,
-    M,L,K ∈ {0,1}) that is also divisible by lacing[i] so TRED's
-    _validate_shapes passes:
+    Round each axis up to the cuFFT-cost-optimal 5-smooth integer (no
+    divisibility constraint — TRED removed
+    `convo_o_shape[i] % lacing[i] == 0` from `_validate_shapes`):
 
-        convo_o_shape[i] = cost_optimal_smooth(per_lane_target[i],
-                                               divisor=lacing[i])
+        convo_o_shape[i] = cost_optimal_smooth(per_lane_target[i])
 
-    For the standard NDLAr setup (npath=10, npixpersuper=4,
-    response (90, 90, 1400)):
-      * spatial: cost_optimal_smooth(4 + 9 - 1 = 12, divisor=10) = 20
-      * time   : cost_optimal_smooth(32 + 1400 - 1 = 1431, divisor=1) = 1536
+    For an NDLAr setup with response raw (25, 25, 2000) → effective
+    (50, 50, 2000), npath=10, npixpersuper=4:
+      * spatial: per_lane = 4 + 5 - 1 = 8     →  cost_optimal_smooth(8)    = 8
+      * time   : per_lane = 32 + 2000 - 1 = 2031 → cost_optimal_smooth(2031) = 2048
     """
     chunk_shape = (npixpersuper * nimperpix, npixpersuper * nimperpix, ntickperslice)
     lacing = (nimperpix, nimperpix, 1)
@@ -492,16 +488,10 @@ def derive_shapes(
         chunk_shape[i] // lacing[i] + response_shape[i] // lacing[i] - 1
         for i in range(3)
     )
-    # convo_o_shape IS the per-lane FFT size: smallest cuFFT-friendly
-    # size >= per_lane_target[i] that is divisible by lacing[i].
     convo_choices = tuple(
-        cost_optimal_smooth(per_lane_target[i], lacing[i]) for i in range(3)
+        cost_optimal_smooth(per_lane_target[i], 1) for i in range(3)
     )
     convo_o = tuple(c[0] for c in convo_choices)
-    # Unconstrained (divisor=1): shows the trade-off vs lacing constraint.
-    convo_o_unconstrained = tuple(
-        cost_optimal_smooth(per_lane_target[i], 1)[0] for i in range(3)
-    )
     chunksum_i = pick_chunksum_i_shape(
         chunk_shape, convo_o, npixpersuper, ntickperslice)
     chunksum_readout = tuple(em.TRED_CHUNKSUM_READOUT_SHAPE)
@@ -510,7 +500,6 @@ def derive_shapes(
         "lacing": lacing,
         "per_lane_target": per_lane_target,
         "convo_o_shape": list(convo_o),
-        "convo_o_shape_unconstrained": list(convo_o_unconstrained),
         "chunksum_i_shape": list(chunksum_i),
         "chunksum_readout_shape": list(chunksum_readout),
     }
@@ -1148,9 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
         f"  per-lane response (pixels):({pl_response[0]}, {pl_response[1]}, {pl_response[2]})",
         f"  per-lane target = signal + response - 1 = "
         f"({pl_target[0]}, {pl_target[1]}, {pl_target[2]})",
-        f"  convo_o_shape = per-lane FFT size (cost-optimal, divisible by lacing): {convo_o_shape}",
-        f"    Cost-optimal if lacing constraint relaxed: "
-        f"{derived.get('convo_o_shape_unconstrained', convo_o_shape)}.",
+        f"  convo_o_shape = per-lane FFT size (cost-optimal 5-smooth >= per-lane target): {convo_o_shape}",
         "",
         "Per-stage analysis (memory + tunable knob + verdict against budget):",
     ]
@@ -1258,6 +1245,16 @@ def main(argv: list[str] | None = None) -> int:
             "stage_suggestions": suggestions,
             "advisory": advisory,
             "warnings": seg_warnings,
+            # GPU budget the tuning was done against (None when no GPU /
+            # forced CPU); plus the usable fraction the recommender
+            # applies. Surfaced so the agent can quote concrete numbers
+            # to the user without re-deriving them.
+            "gpu_bytes": int(args.gpu_bytes) if args.gpu_bytes else None,
+            "gpu_source": gpu_source,
+            "gpu_usable_fraction": float(em.GPU_USABLE_FRACTION),
+            "budget_bytes": (int(args.gpu_bytes * em.GPU_USABLE_FRACTION)
+                              if args.gpu_bytes else None),
+            "auto_event_filter": auto_event_filter_summary,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2))

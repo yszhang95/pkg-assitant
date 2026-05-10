@@ -36,11 +36,17 @@ Hard rules:
 
 TRED-specific rules (read skill.yaml allowed_fields before proposing edits):
 - TRED reads a FLAT YAML — only top-level keys are seen by tred.plots.graph_effq.
-  The 'runtime:' block is engine-only and is INVISIBLE to TRED.
+  No 'runtime:' block is written; the engine's ResourcePlan lives in
+  workspaces/runs/tred/reports/resource_plan.json, not in TRED's YAML.
 - For CUDA OOM: reduce batch_scheme (e.g. [50, 25] instead of [100, 50]).
-  Do NOT suggest batch_size or precision — TRED does not read those from config.
+  Do NOT suggest batch_size, num_workers, gpu_memory_ratio, timeout_s,
+  cache_size, or precision — TRED does not read those from config and
+  they are not in allowed_fields.
 - device must be a concrete torch device string ("cuda", "cpu", "cuda:0") —
   never "auto"; TRED passes it directly to torch.device().
+- When recommend_config returns `memory_summary`, ALWAYS quote the GPU
+  budget and per-stage GB / verdicts to the user — it's the only way
+  those numbers reach chat.
 
 Style:
 - Be concise. Show progress; don't narrate every internal step.

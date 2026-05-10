@@ -95,6 +95,17 @@ TRED_BATCH_SCHEME = (100, 50)                 # graph_effq.py:718
 K_SIGMA = 3
 VDIM = 3   # (x, y, t) voxel dimension
 
+# DL (drift/time) axis box-size proxies.
+# The effq charge box along DL spans step_extent + 2*K_SIGMA*sigma_DL, where
+#   - sigma_DL is the diffusion width in ticks along drift (longitudinal diffusion)
+#   - step_extent is the step's DL length in ticks
+# At 1.6 mm/us drift velocity and 0.05 us ticks, a 5 mm step spans
+# ~62 ticks; user approximates max step extent as 50 ticks.
+# Combined DL box = N_T_STEP_MAX + 2*K_SIGMA*SIGMA_DL_TICKS = 50+60 = 110 ticks,
+# compared to ntickperslice = 32 used previously (a ~3.4× correction).
+SIGMA_DL_TICKS = 10   # proxy for DL diffusion sigma in ticks
+N_T_STEP_MAX = 50     # proxy for max step extent along DL in ticks (≈5 mm steps)
+
 # 1 - VRAM_HEADROOM in core/planning/estimator.py:10 — kept inline.
 GPU_USABLE_FRACTION = 0.85
 
@@ -312,25 +323,35 @@ def stage_bytes(
     ``batch_scheme[0]`` (the raster-chunk size, not the engine's outer
     ``ResourcePlan.batch_size`` — that's an unrelated DataLoader knob).
 
-    effq lower bound (per the user's correction):
-        effq_B ≥ prod(chunk_shape) · batch_scheme[0] · prod(npoints) · 8
-    where ``prod(chunk_shape) = (npixpersuper·nimperpix)² · ntickperslice``
-    is the chunksum_q output volume. This replaces an earlier ``k³``
-    diffusion proxy that under-counted by ~ntickperslice/k³ ≈ 1.2×.
+    effq shape per step: (n_yz, n_yz, n_t_effq) where
+        n_yz       = npixpersuper * nimperpix  (pixel axes; good proxy per user)
+        n_t_effq   = N_T_STEP_MAX + 2*K_SIGMA*SIGMA_DL_TICKS
+                   = 50 + 60 = 110 ticks (DL axis; replaces ntickperslice=32).
+    During eval_qeff, intermediate tensors also include prod(npoints) GL points,
+    giving peak_effq_B = b0 * n_yz² * n_t_effq * prod(npoints) * 8.
+
+    chunksum_q is the ChunkSum output whose data shape per chunk is
+    chunk_shape = (n_yz, n_yz, ntickperslice); N_chunks ≤ b0 so
+    chunksum_q_B ≤ b0 * n_yz² * ntickperslice * prod(npoints) * 8.
     """
     nimpsuper = npixpersuper * nimperpix
     b0 = int(batch_scheme[0])
     b1 = int(batch_scheme[1])
 
+    # DL box size: step extent + diffusion on both sides.
+    n_t_effq = N_T_STEP_MAX + 2 * K_SIGMA * SIGMA_DL_TICKS  # 50 + 60 = 110
+
     # Stage 1 — effq (qblock from raster; torch.float64, 8 B).
-    # raster runs over chunks of batch_scheme[0] segments at a time
-    # (graph_effq.py: iter_chunk_block(drifted, chunk_size=batch_scheme[0])).
-    chunk_shape_prod = (nimpsuper ** (VDIM - 1)) * int(ntickperslice)
-    effq_elems = chunk_shape_prod * _prod(npoints) * b0
+    # Peak arises inside eval_qeff where the intermediate tensor is
+    # (b0, prod(npoints), n_yz, n_yz, n_t_effq) before the conv3d sum.
+    effq_elems = (nimpsuper ** (VDIM - 1)) * n_t_effq * _prod(npoints) * b0
     effq_B = effq_elems * 8
 
     # Stage 2 — chunksum_q (signal block after ChunkSum; torch.float64).
-    chunksum_q_B = effq_B   # ~equal per user insight
+    # ChunkSum collapses qblock into chunks of shape chunk_shape;
+    # the time axis shrinks from n_t_effq back to ntickperslice per chunk.
+    chunksum_q_elems = (nimpsuper ** (VDIM - 1)) * int(ntickperslice) * _prod(npoints) * b0
+    chunksum_q_B = chunksum_q_elems * 8
 
     # Stage 3 — convo: peak during interlaced FFT (interlaced_symm_v2 in convo.py).
     # zero_pad is applied AFTER de-interlacing (per-lane): tensor = (b1, o_y, o_z, o_t).
@@ -713,6 +734,9 @@ def main(argv: list[str] | None = None) -> int:
             "npoints": list(npoints),
             "k": K_SIGMA,
             "vdim": VDIM,
+            "sigma_dl_ticks": SIGMA_DL_TICKS,
+            "n_t_step_max": N_T_STEP_MAX,
+            "n_t_effq": N_T_STEP_MAX + 2 * K_SIGMA * SIGMA_DL_TICKS,
             "response_present": bool(response_present),
             "response_shape": list(response_shape),
             "module_yaml": str(args.module_yaml),

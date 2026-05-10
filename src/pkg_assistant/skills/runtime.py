@@ -86,8 +86,18 @@ class Skill:
     def render_config(
         self, plan: ResourcePlan, base: dict[str, Any], out_path: Path
     ) -> Path:
+        # Preserve any leading `# ...` comment block from the existing
+        # config so that re-renders (apply_suggestion / retry) don't
+        # wipe context written by a recommend_config helper — for TRED
+        # that includes the per-stage memory analysis the user relies on
+        # to read the YAML. We capture only the comment block at the top
+        # (until the first non-comment, non-blank line) so the content
+        # inside the YAML is fully owned by the Jinja render.
+        preserved_header = _read_leading_comments(out_path)
         tpl = self._jinja.get_template(self.manifest.config.template)
         rendered = tpl.render(plan=plan.model_dump(), base=base or {})
+        if preserved_header:
+            rendered = preserved_header + rendered
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered)
         return out_path
@@ -151,3 +161,30 @@ class Skill:
     def retry_rules(self) -> dict[str, Any]:
         path = self.skill_dir / self.manifest.retry_rules_file
         return yaml.safe_load(path.read_text()) or {}
+
+
+def _read_leading_comments(path: Path) -> str:
+    """Return the leading run of `#`-comment / blank lines from `path`,
+    or "" if the file doesn't exist or starts with content. Used to
+    carry over recommend_config's memory-analysis header across
+    re-renders that go through the Jinja template.
+    """
+    if not path.exists():
+        return ""
+    try:
+        text = path.read_text()
+    except OSError:
+        return ""
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith("#") or stripped == "" or stripped == "\n":
+            out.append(line)
+            continue
+        break
+    if not out:
+        return ""
+    blob = "".join(out)
+    if not blob.endswith("\n"):
+        blob += "\n"
+    return blob

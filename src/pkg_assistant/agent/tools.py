@@ -43,6 +43,11 @@ def _err(msg: str, **kw: Any) -> dict:
     return {"ok": False, "error": msg, **kw}
 
 
+def _clean_path(p: str) -> str:
+    """Strip whitespace and stray trailing punctuation the LLM may append."""
+    return p.strip().rstrip(".,;:!? \t")
+
+
 def _list_skills(_: ToolDeps, _args: dict) -> dict:
     names = skill_loader.available()
     out = []
@@ -76,7 +81,7 @@ def _get_hardware(_: ToolDeps, _args: dict) -> dict:
 
 def _plan(deps: ToolDeps, args: dict) -> dict:
     name = args["skill"]
-    input_path = Path(args["input_path"])
+    input_path = Path(_clean_path(args["input_path"]))
     base_path = args.get("base_config_path")
     import yaml
     if base_path:
@@ -127,7 +132,7 @@ def _execute(
     """Shared body for `test` and `run`. Auto-retries once on known error."""
     name = args["skill"]
     config = Path(args["config_path"])
-    input_path = Path(args["input_path"])
+    input_path = Path(_clean_path(args["input_path"]))
     event_id = args.get("event_id")
 
     try:
@@ -333,7 +338,7 @@ def _recommend_config(deps: ToolDeps, args: dict) -> dict:
     report_path = Path(args.get("report_path") or paths.reports / "recommend.json")
 
     cmd: list[str] = [_sys.executable, str(helper),
-                      "--in", str(args["input_path"]),
+                      "--in", _clean_path(args["input_path"]),
                       "--output", str(out_path),
                       "--report", str(report_path)]
     if args.get("module_yaml"):
@@ -365,6 +370,49 @@ def _recommend_config(deps: ToolDeps, args: dict) -> dict:
         "stderr_tail": "\n".join(result.stderr.splitlines()[-25:]),
         "return_code": result.returncode,
     }
+
+    # Parse the report and surface a compact memory_summary so the LLM
+    # has concrete per-stage numbers to relay to the user. Without this,
+    # the helper's analysis lives only as YAML comments + a JSON file
+    # the agent never reads, and the user sees nothing about memory in
+    # chat — which is what motivated this wrapper.
+    if report_path.exists():
+        try:
+            rep = read_json(report_path)
+            stages = rep.get("stage_bytes_at_peak", {}) or {}
+            stage_info = rep.get("stage_info", {}) or {}
+            stage_suggestions = rep.get("stage_suggestions", {}) or {}
+            budget = rep.get("budget_bytes")
+            mem: dict[str, Any] = {
+                "peak_event_id": rep.get("peak_event_id"),
+                "peak_n_active_pixels": rep.get("peak_n_active_pixels"),
+                "n_events": rep.get("n_events"),
+                "gpu_bytes": rep.get("gpu_bytes"),
+                "gpu_source": rep.get("gpu_source"),
+                "budget_bytes": budget,
+                "budget_gb": (round(budget / 1024**3, 3)
+                              if budget else None),
+                "advisory": rep.get("advisory"),
+                "stages": {},
+                "auto_event_filter": rep.get("auto_event_filter"),
+            }
+            for stage, b in stages.items():
+                info = stage_info.get(stage, {}) or {}
+                entry: dict[str, Any] = {
+                    "bytes": int(b),
+                    "gb": round(int(b) / 1024**3, 3),
+                    "description": info.get("description"),
+                    "knob": info.get("knob"),
+                    "tunable": info.get("tunable"),
+                    "verdict": stage_suggestions.get(stage),
+                }
+                if budget:
+                    entry["fits"] = int(b) <= int(budget)
+                mem["stages"][stage] = entry
+            payload["memory_summary"] = mem
+        except Exception as e:
+            payload["memory_summary_error"] = f"{type(e).__name__}: {e}"
+
     if result.returncode != 0:
         return _err("recommend_config exited non-zero; see stderr_tail",
                     **payload)
@@ -421,7 +469,7 @@ def build_tool_specs(catalog: list[CatalogEntry]) -> list[dict]:
             "base_config_path": {"type": "string", "description": "Optional YAML to merge into the rendered config."}},
            ["skill", "input_path"]),
         fn("recommend_config",
-           "Invoke the skill's own `scripts/recommend_config.py` helper to compose a complete, validated config.yaml from input + auto-discovered geometry/response/GPU + per-event memory analysis. Prefer this over `plan` for skills that ship the helper (TRED does). Returns the rendered config path plus the helper's stdout/stderr tails (which include the exact `tred ...` run command and per-stage memory verdicts).",
+           "Invoke the skill's own `scripts/recommend_config.py` helper to compose a complete, validated config.yaml from input + auto-discovered geometry/response/GPU + per-event memory analysis. Prefer this over `plan` for skills that ship the helper (TRED does). Returns the rendered config path, the helper's stdout/stderr tails, and a structured `memory_summary` (per-stage bytes, knob, verdict vs. GPU budget, peak event, advisory). When the result includes `memory_summary`, ALWAYS quote the per-stage numbers and the budget in your reply to the user — that's the only place those numbers surface in chat.",
            {"skill": _skill_param(),
             "input_path": {"type": "string", "description": "Path to the input HDF5."},
             "config_path": {"type": "string", "description": "Output config YAML path; defaults to workspaces/runs/<skill>/configs/generated/config.yaml."},

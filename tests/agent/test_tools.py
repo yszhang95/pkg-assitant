@@ -88,12 +88,16 @@ def test_recommend_config_tool_exists_in_specs():
         assert "electrons" in props[k]["description"].lower()
 
 
-def test_recommend_config_dispatches_to_skill_helper(deps, tmp_path: Path):
+@pytest.mark.parametrize("path_suffix", ["", "."], ids=["clean", "trailing_period"])
+def test_recommend_config_dispatches_to_skill_helper(deps, tmp_path: Path, path_suffix: str):
     """The agent's recommend_config tool subprocess-invokes the skill's
     own scripts/recommend_config.py. We synthesise a 2x2-compatible
     NDLAr-segments HDF5 and a stub response NPZ next to it; the tool
     should auto-discover both, write a config, and round-trip stdout
-    paths to the agent."""
+    paths to the agent.
+
+    path_suffix="" tests the clean path; path_suffix="." simulates the LLM
+    appending a sentence-ending period to the filename, which must be stripped."""
     # Synthetic input: 200 segments inside 2x2 TPC 0 (covers /tests/playground geometry).
     SEG_DTYPE = np.dtype([
         ("event_id", "<u4"), ("vertex_id", "<i8"),
@@ -136,7 +140,7 @@ def test_recommend_config_dispatches_to_skill_helper(deps, tmp_path: Path):
         "recommend_config",
         {
             "skill": "tred",
-            "input_path": str(inp),
+            "input_path": str(inp) + path_suffix,
             "module_yaml": str(PLAY / "2x2_mod2mod_variation.yaml"),
             "tile_yaml":   str(PLAY / "multi_tile_layout-2.4.16.yaml"),
             "uncorr_noise_e": 500.0,
@@ -171,37 +175,56 @@ def test_apply_suggestion_rejects_forbidden_field(deps, tmp_path):
     assert "secret_field" in out["error"] or "forbidden" in out["error"]
 
 
-def test_apply_suggestion_preview_when_unconfirmed(deps, tmp_path):
+def test_apply_suggestion_rejects_engine_only_field(deps, tmp_path):
+    """Engine knobs (num_workers / batch_size / timeout_s / ...) are no
+    longer in TRED's allowed_fields — only `device` from ResourcePlan
+    survives, because it's the only runtime field TRED actually reads.
+    """
     cfg = tmp_path / "c.yaml"
-    cfg.write_text("runtime:\n  num_workers: 4\n  device: cpu\n")
+    cfg.write_text("device: cpu\n")
     out = tools_mod.dispatch("apply_suggestion", {
         "skill": "tred",
         "config_path": str(cfg),
         "reason": "cpu_memory",
         "edits": [{"field": "num_workers", "value": 2}],
+    }, deps)
+    assert out["ok"] is False
+    assert "num_workers" in out["error"] or "forbidden" in out["error"]
+
+
+def test_apply_suggestion_preview_for_device(deps, tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("device: cuda\n")
+    out = tools_mod.dispatch("apply_suggestion", {
+        "skill": "tred",
+        "config_path": str(cfg),
+        "reason": "cuda_error",
+        "edits": [{"field": "device", "value": "cpu"}],
     }, deps)
     assert out["ok"]
     assert out["applied"] is False
     assert out["requires_approval"] is True
     # Config untouched
-    assert "num_workers: 4" in cfg.read_text()
+    assert "device: cuda" in cfg.read_text()
 
 
-def test_apply_suggestion_applies_runtime_field_when_confirmed(deps, tmp_path):
-    """ResourcePlan fields (num_workers) land in the runtime: block."""
+def test_apply_suggestion_applies_device_when_confirmed(deps, tmp_path):
+    """`device` is the surviving ResourcePlan field; it lands at top-level
+    (TRED reads it there) — there is no longer a `runtime:` block."""
     cfg = tmp_path / "c.yaml"
-    cfg.write_text("runtime:\n  num_workers: 4\n  device: cpu\n")
+    cfg.write_text("device: cuda\n")
     out = tools_mod.dispatch("apply_suggestion", {
         "skill": "tred",
         "config_path": str(cfg),
-        "reason": "cpu_memory",
-        "edits": [{"field": "num_workers", "value": 2}],
+        "reason": "cuda_error",
+        "edits": [{"field": "device", "value": "cpu"}],
         "confirmed": True,
     }, deps)
     assert out["ok"]
     assert out["applied"] is True
     rendered = cfg.read_text()
-    assert "num_workers: 2" in rendered
+    assert "device: cpu" in rendered
+    assert "runtime:" not in rendered
 
 
 def test_apply_suggestion_applies_tred_field_when_confirmed(deps, tmp_path):

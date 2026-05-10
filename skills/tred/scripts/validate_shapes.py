@@ -68,11 +68,15 @@ def _validate_shapes(
     chunksum_i_shape = tuple(int(x) for x in chunksum_i_shape)
     lacing = tuple(int(x) for x in lacing)
 
-    for ax, (o, l) in enumerate(zip(convo_o_shape, lacing)):
-        if o % l:
-            errors.append(
-                f"convo_o_shape[{ax}]={o} must be a multiple of lacing[{ax}]={l}"
-            )
+    # NOTE: the old `convo_o_shape[i] % lacing[i] == 0` constraint was
+    # removed from upstream tred.plots.graph_effq._validate_shapes — it
+    # was never required by the math. The mirror dropped it accordingly.
+    # Linear-convolution sizing is enforced at runtime by
+    # tred.convo.interlaced_symm_v2 (compares against
+    # dft_shape(signal//steps, response//steps)) — that bound is
+    # physically meaningful and cannot be checked here without knowing
+    # the response shape; pass --response to the recommender for an
+    # offline check.
 
     for ax, (ci, ck, co) in enumerate(zip(chunksum_i_shape, chunk_shape, convo_o_shape)):
         if ck % ci:
@@ -109,7 +113,10 @@ def validate_config(cfg: dict, nimperpix_override: int | None = None) -> list[st
     ``tred.plots.graph_effq.fullsim`` derives it from the response NPZ
     (``int(fres['npath'])``). Pass ``nimperpix_override`` (e.g. read from
     the same NPZ) for an accurate offline check; otherwise we fall back
-    to the upstream module-level default of 10.
+    to the upstream module-level default of 10. With the lacing
+    constraint gone, ``nimperpix`` only feeds chunk_shape sizing; the
+    chunksum_i / chunksum_readout / twindow checks no longer involve it
+    via convo_o_shape.
     """
     convo_o_shape = _coerce_tuple(cfg.get("convo_o_shape"), DEFAULT_CONVO_O_SHAPE)
     chunksum_i_shape = _coerce_tuple(cfg.get("chunksum_i_shape"), DEFAULT_CHUNKSUM_I_SHAPE)

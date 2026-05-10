@@ -172,10 +172,14 @@ The skill explicitly exposes a **subset** of TRED's parameters. Anything
 NOT in this subset is left to TRED's own defaults at runtime — the
 skill template does not shadow them.
 
-**Engine-level (`runtime:` block — NOT read by TRED itself):**
-`num_workers`, `gpu_memory_ratio`, `timeout_s`, `cache_size`, `device`.
-Note: `batch_size` and `precision` are removed from allowed_fields — TRED
-never reads them from config and they have no effect on GPU memory usage.
+**Engine-level (only `device` survives in allowed_fields):**
+TRED reads `device` at top-level. All other engine knobs
+(`batch_size`, `num_workers`, `gpu_memory_ratio`, `timeout_s`,
+`cache_size`, `precision`) are NOT in `allowed_fields` and are not
+written into the rendered YAML — TRED never reads them, and exposing
+them as suggestable would mislead the LLM into proposing edits that
+have no effect. Engine state lives in
+`workspaces/runs/<skill>/reports/resource_plan.json`.
 
 **TRED top-level fields (user-tuned via `--base-config base.yaml`):**
 
@@ -193,7 +197,7 @@ never reads them from config and they have no effect on GPU memory usage.
 | `response_path` | response NPZ path | `graph_effq.py:702` |
 
 The template only renders keys the user provides in their base config
-(plus the `runtime:` block). Any omitted key falls through to TRED's
+plus the top-level `device:`. Any omitted key falls through to TRED's
 own value at runtime — see the `TRED_*` literals in
 `scripts/estimate_memory.py` for the upstream values, cited line by
 line.
@@ -202,12 +206,18 @@ line.
 
 Enforced upstream by `tred.plots.graph_effq._validate_shapes`:
 
-- `convo_o_shape[i] % lacing[i] == 0` (lacing = `[nimperpix, nimperpix, 1]`,
-  upstream default `nimperpix=10`).
 - `chunksum_i_shape[i]` divides `chunk_shape[i]` (chunk_shape =
   `(npixpersuper*nimperpix, npixpersuper*nimperpix, ntickperslice)`).
 - `chunksum_i_shape[i]` divides `convo_o_shape[i]`.
 - `twindow_max % chunksum_readout_shape[-1] == 0`.
+
+Enforced at runtime by `tred.convo.interlaced_symm_v2` (linear-conv, no wrap):
+
+- `convo_o_shape[i] >= dft_shape(signal//lacing, response//lacing)[i]`
+  = `(npixpersuper + response.shape[i]//lacing[i] - 1)` per axis. The
+  recommender derives this exactly. The earlier
+  `convo_o_shape[i] % lacing[i] == 0` constraint was removed upstream
+  (it was never required by the math).
 
 `scripts/validate_shapes.py` runs the same checks offline:
 
@@ -258,7 +268,7 @@ What it derives:
 
 | Knob | How |
 |---|---|
-| `convo_o_shape` | `chunk_shape + response.shape - 1` per axis (FFT linear-convo target), rounded up to the next 5-smooth integer divisible by `lacing` (= `nimperpix` spatial / 1 time). Avoids both circular wrap-around and slow non-smooth FFTs. |
+| `convo_o_shape` | per-lane FFT target `(npixpersuper + response.shape//lacing - 1)` per axis (linear-convo bound), rounded up to the cuFFT-cost-optimal 5-smooth integer. The lacing-divisibility constraint was removed upstream, so the recommender now picks the genuinely cheapest size. |
 | `chunksum_i_shape` | `gcd(chunk_shape, convo_o_shape)` per axis — always satisfies the divisibility constraints. |
 | `chunksum_readout_shape` | TRED's literal default `(1, 1, 120)` (no per-event signal). |
 | `batch_scheme[0]` | Largest value such that `effq` / `chunksum_q` (∝ b₀) fits in `0.85·gpu_bytes`. |
@@ -324,7 +334,7 @@ Where:
 - `nimpsuper = npixpersuper · nimperpix` (= `chunk_shape[0:2]` at `graph_effq.py:235`).
 - `vdim = 3` (transverse + drift-time voxel).
 - `k = 3` is the diffusion sigma extent (3-σ envelope, empirical).
-- `batch_scheme[0]` (default `100`, `graph_effq.py:718`) is the raster-chunk size that drives effq / chunksum_q memory; it is **not** the engine's `ResourcePlan.batch_size` — that field lives only in the `runtime:` block and is never read by TRED from config.
+- `batch_scheme[0]` (default `100`, `graph_effq.py:718`) is the raster-chunk size that drives effq / chunksum_q memory; it is **not** the engine's `ResourcePlan.batch_size` — that field is no longer rendered into the YAML at all (TRED never read it).
 - `batch_scheme[1]` (default `50`) sets the convo iteration chunk; bigger values give fewer convo iterations and lower convo memory.
 - `N_active` = peak unique pixel count across the **(TPC, outer-batch)** tuples processed by the inner loop, NOT the event-wide total. `chunksum_readout(currents)` is called once per (TPC, outer-batch) at `graph_effq.py:499`; its buffer is freed before the next call, so GPU peak is the worst single call. Within each TPC we voxel-set-dedupe the (y, z) endpoints and split into outer batches of `4096*8 = 32768` segments (`graph_effq.py:245` hard-coded), then take the max across all (TPC, batch) tuples. Mirrors `concatenate_waveforms`' `torch.unique(location[:, :-1], dim=0)` at `graph_effq.py:145-146`.
 - `response.shape` comes from the response NPZ (`fres["response"].shape`); when absent, defaults to `(nimperpix·9, nimperpix·9, 6400)`.
@@ -432,8 +442,8 @@ The engine's completion checker scans logs for that pattern.
 | Error class | Source | Auto-retry |
 |---|---|---|
 | `cuda_oom` | torch OOM | **no** — surfaces to agent; fix is reduce `batch_scheme` |
-| `cpu_memory` | python MemoryError | yes — halve `num_workers` |
-| `timeout` | runner | yes — double `timeout_s` |
+| `cpu_memory` | python MemoryError | rule mutates engine plan only — TRED ignores `num_workers`, so this is a no-op for TRED |
+| `timeout` | runner | rule mutates engine plan only — runner currently doesn't pass `timeout_s` to subprocess, so this is a no-op |
 | `cuda_error` | runtime CUDA failure | yes — fall back to `device=cpu` |
 | `shape_mismatch` | `_validate_shapes` ValueError | **no** — see below |
 
