@@ -610,7 +610,7 @@ def tune_batch_scheme(
     # chunksum_readout has no knob the agent can tune; surface as advisory.
     if sb["chunksum_readout"] > budget:
         adv = (
-            f"chunksum_readout = (N_active + response[0]) * response[1] * "
+            f"chunksum_readout = (N_active + response[0]) * ceil(response[1]/nimperpix) * "
             f"twindow_max * 4 = {sb['chunksum_readout']/1024**3:.2f} GB > "
             f"budget {budget/1024**3:.2f} GB. No allowed_field reduces "
             f"this stage (twindow_max must cover the physics window). "
@@ -638,13 +638,17 @@ def tune_batch_scheme(
 STAGE_INFO = {
     "effq": {
         "description": "raster output qblock (float64)",
-        "scaling": "∝ batch_scheme[0] · npixpersuper² · nimperpix^(vdim-1) · k³ · prod(npoints)",
+        "scaling": (
+            "∝ batch_scheme[0] · nimpsuper² · n_t_effq · prod(npoints), where "
+            "nimpsuper = npixpersuper·nimperpix and "
+            "n_t_effq = N_T_STEP_MAX + 2·K_SIGMA·SIGMA_DL_TICKS (DL box = step + diffusion)"
+        ),
         "knob": "batch_scheme[0]",
         "tunable": True,
     },
     "chunksum_q": {
-        "description": "chunksum on qblock (float64; ≈ effq)",
-        "scaling": "∝ batch_scheme[0] (same as effq)",
+        "description": "chunksum on qblock (float64; DL axis collapses to ntickperslice per chunk → smaller than effq)",
+        "scaling": "∝ batch_scheme[0] · nimpsuper² · ntickperslice · prod(npoints)",
         "knob": "batch_scheme[0]",
         "tunable": True,
     },
@@ -662,7 +666,7 @@ STAGE_INFO = {
     },
     "chunksum_readout": {
         "description": "final readout currents (float32)",
-        "scaling": "∝ (N_active + response[0]) · response[1] · twindow_max",
+        "scaling": "∝ (N_active + response[0]) · ceil(response[1]/nimperpix) · twindow_max",
         "knob": "NONE — twindow_max must cover the physics window; "
                 "no allowed_field reduces this stage",
         "tunable": False,

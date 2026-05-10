@@ -324,16 +324,17 @@ Models the five tensors that drive TRED's GPU peak:
 
 | Stage | Tensor | dtype | Formula |
 |---|---|---|---|
-| effq | qblock from raster (`graph_effq.py:397`) | float64 | `nimpsuper^(vdim-1) · k³ · prod(npoints) · batch_scheme[0] · 8 B` |
-| chunksum_q | signal block after ChunkSum (`:408`) | float64 | ≈ effq |
+| effq | qblock from raster (`graph_effq.py:397`) | float64 | `nimpsuper^(vdim-1) · n_t_effq · prod(npoints) · batch_scheme[0] · 8 B` |
+| chunksum_q | signal block after ChunkSum (`:408`) | float64 | `nimpsuper^(vdim-1) · ntickperslice · prod(npoints) · batch_scheme[0] · 8 B` |
 | convo | LacedConvo iblock (`:434`) | float32 | `⌈N_active/batch_scheme[1]⌉ · prod(convo_o_shape) · 4 B` |
 | chunksum_i | chunksum_inplace_v2 output (`:443`) | float32 | `N_active · prod(chunksum_i_shape) · 4 B` |
-| chunksum_readout | concatenated currents (`:499-500`) | float32 | `(N_active + response.shape[0]) · response.shape[1] · twindow_max · 4 B` |
+| chunksum_readout | concatenated currents (`:499-500`) | float32 | `(N_active + response.shape[0]) · ceil(response.shape[1]/nimperpix) · twindow_max · 4 B` |
 
 Where:
 - `nimpsuper = npixpersuper · nimperpix` (= `chunk_shape[0:2]` at `graph_effq.py:235`).
 - `vdim = 3` (transverse + drift-time voxel).
 - `k = 3` is the diffusion sigma extent (3-σ envelope, empirical).
+- `n_t_effq = N_T_STEP_MAX + 2·k·SIGMA_DL_TICKS` is the effq DL (drift/time) box size, set by step extent + longitudinal diffusion. Defaults: `N_T_STEP_MAX = 50` ticks (≈5 mm step at 1.6 mm/µs, 0.05 µs ticks); `SIGMA_DL_TICKS = 10` ticks. → `n_t_effq = 110` ticks. This replaces the previous use of `ntickperslice = 32` for the effq DL axis (a ~3.4× correction). `ntickperslice` is still the DL extent **after** ChunkSum and so still drives `chunksum_q`.
 - `batch_scheme[0]` (default `100`, `graph_effq.py:718`) is the raster-chunk size that drives effq / chunksum_q memory; it is **not** the engine's `ResourcePlan.batch_size` — that field is no longer rendered into the YAML at all (TRED never read it).
 - `batch_scheme[1]` (default `50`) sets the convo iteration chunk; bigger values give fewer convo iterations and lower convo memory.
 - `N_active` = peak unique pixel count across the **(TPC, outer-batch)** tuples processed by the inner loop, NOT the event-wide total. `chunksum_readout(currents)` is called once per (TPC, outer-batch) at `graph_effq.py:499`; its buffer is freed before the next call, so GPU peak is the worst single call. Within each TPC we voxel-set-dedupe the (y, z) endpoints and split into outer batches of `4096*8 = 32768` segments (`graph_effq.py:245` hard-coded), then take the max across all (TPC, batch) tuples. Mirrors `concatenate_waveforms`' `torch.unique(location[:, :-1], dim=0)` at `graph_effq.py:145-146`.

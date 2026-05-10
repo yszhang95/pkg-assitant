@@ -364,8 +364,10 @@ def stage_bytes(
     chunksum_i_B = n_active_pixels * _prod(chunksum_i_shape) * 4
 
     # Stage 5 — chunksum_readout (final readout currents; torch.float32).
+    # response_shape is in inter-pixel sample units; divide by nimperpix to get pixels.
+    resp_pix = math.ceil(int(response_shape[1]) / nimperpix)
     chunksum_readout_B = (
-        (n_active_pixels + int(response_shape[0])) * int(response_shape[1])
+        (n_active_pixels + int(response_shape[0])) * resp_pix
         * int(twindow_max) * 4
     )
 
@@ -466,7 +468,7 @@ def make_recommendations(
             "suggested_value": None,
             "rationale": (
                 f"peak_stage=chunksum_readout = (N_active + response[0]) * "
-                f"response[1] * twindow_max * 4 = {peak_B/1024**3:.2f} GB > "
+                f"ceil(response[1]/nimperpix) * twindow_max * 4 = {peak_B/1024**3:.2f} GB > "
                 f"budget {budget/1024**3:.2f} GB. N_active={n_active_pixels:,} "
                 f"is the peak unique-pixel count over (TPC, outer-batch) "
                 f"tuples. twindow_max must cover the physics time window, "
