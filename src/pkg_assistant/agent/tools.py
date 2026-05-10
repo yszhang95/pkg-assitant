@@ -78,10 +78,11 @@ def _plan(deps: ToolDeps, args: dict) -> dict:
     name = args["skill"]
     input_path = Path(args["input_path"])
     base_path = args.get("base_config_path")
-    base = {}
+    import yaml
     if base_path:
-        import yaml
         base = yaml.safe_load(Path(base_path).read_text()) or {}
+    else:
+        base = {}
     try:
         sk = skill_loader.load(name)
         paths = runs_for(deps.workspace, sk.name)
@@ -89,6 +90,16 @@ def _plan(deps: ToolDeps, args: dict) -> dict:
         hw = probe_hardware()
         manifest = sk.probe_inputs(input_path)
         plan = sk.estimate_resources(manifest, hw)
+        # Preserve any skill-specific keys already written by recommend_config
+        # (e.g. module_yaml, convo_o_shape, batch_scheme for TRED) so that
+        # calling plan does not wipe a previously rendered config.
+        if not base_path:
+            existing = paths.configs / "config.yaml"
+            if existing.exists():
+                from pkg_assistant.skills.schemas import ResourcePlan
+                raw = yaml.safe_load(existing.read_text()) or {}
+                _plan_keys = set(ResourcePlan.model_fields.keys()) | {"runtime", "device"}
+                base = {k: v for k, v in raw.items() if k not in _plan_keys}
         cfg_path = sk.render_config(plan, base, paths.configs / "config.yaml")
         expected = sk.expected_event_ids(manifest)
         write_json(paths.reports / "expected_events.json", {"expected_event_ids": expected})
@@ -154,7 +165,11 @@ def _execute(
             current_plan = ResourcePlan()
         new_plan = apply_for_error_class(current_plan, error_class, rules)
         if new_plan is not None:
-            sk.render_config(new_plan, base.get("runtime", {}) and {}, config)
+            # Preserve all non-runtime top-level keys (e.g. TRED-specific
+            # params from recommend_config: module_yaml, convo_o_shape, ...).
+            _plan_keys = set(ResourcePlan.model_fields.keys()) | {"runtime", "device"}
+            _preserved = {k: v for k, v in base.items() if k not in _plan_keys}
+            sk.render_config(new_plan, _preserved, config)
             retry_log = log.with_name(log.stem + ".retry.log")
             cmd2 = sk.build_command(config, input_path, output, event_id=event_id)
             result2 = run_subprocess(cmd2, log_path=retry_log)
