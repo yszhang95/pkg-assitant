@@ -583,27 +583,31 @@ def tune_batch_scheme(
             response_shape=response_shape,
         )
 
-    # Joint tuning under two constraints:
-    #   (a) effq ∝ b0 must fit budget  →  b0 ≤ b0_max
-    #   (b) convo peak = b1 × prod(convo_o_shape) × 64 B ≤ budget  →  b1 ≤ b1_max
-    #       (zero_pad is per-lane after de-interlacing; o_shape IS the per-lane FFT size;
-    #        4 complex128 buffers coexist at the FFT product step = 64 B/elem)
-    #   (c) b1 ≤ b0 (convo loop is *inside* the raster loop)
+    # Compute the largest b0 and b1 that keep each stage within the GPU budget,
+    # then set each to its maximum — growing up from the starting value when the
+    # GPU has capacity to spare, or shrinking down when it doesn't.
     #
-    # Reduce b0 and b1 independently to their respective maxima, then
-    # enforce b1 ≤ b0.  Never grow either beyond its starting value.
+    #   (a) effq and chunksum_q both ∝ b0 → b0_max = budget // bytes_per_b0_unit
+    #       (effq is typically the binding stage; take max of both to be safe)
+    #   (b) convo peak = b1 × prod(convo_o_shape) × 64 B → b1_max = budget // that
+    #       (4 complex128 buffers coexist at the FFT product step = 64 B/elem)
+    #   (c) b1 ≤ b0 (convo loop is *inside* the raster loop — correctness constraint)
     sb = stage_at(b0, b1)
-    per_b0 = sb["effq"] // max(1, b0)
-    b0_max_for_effq = max(1, budget // max(1, per_b0)) if per_b0 > 0 else b0
+    # bytes per unit of b0 from the binding b0-proportional stage (effq vs chunksum_q)
+    per_b0 = max(sb["effq"], sb["chunksum_q"]) // max(1, b0)
+    b0_max = max(1, budget // max(1, per_b0)) if per_b0 > 0 else b0
 
     prod_convo = 1
     for v in convo_o_shape:
         prod_convo *= int(v)
     # complex128 (16 B/elem) × 4 buffers (meas accum, zero_pad output, fftn output, product) = 64 B/elem
-    b1_max_for_convo = max(1, budget // max(1, prod_convo * 64))
+    b1_max = max(1, budget // max(1, prod_convo * 64))
 
-    b0 = min(b0, b0_max_for_effq)
-    b1 = min(b1, b1_max_for_convo, b0)
+    b0 = b0_max              # fill GPU budget (grows up from starting value if room exists)
+    # b1 ≤ b0 is enforced by TRED's runtime: the convo batch loop runs *inside*
+    # the raster batch loop, so any b1 > b0 is silently capped to b0 and wastes
+    # nothing but also gains nothing.  We clamp here so the reported value is honest.
+    b1 = min(b1_max, b0)
 
     sb = stage_at(b0, b1)
 
@@ -655,7 +659,11 @@ STAGE_INFO = {
     "convo": {
         "description": "LacedConvo iblock (complex128, 16 B/elem)",
         "scaling": "∝ batch_scheme[1] · prod(convo_o_shape) × 64 B  (4 × complex128 buffers at FFT product step; zero_pad is per-lane after de-interlacing)",
-        "knob": "batch_scheme[1] — lower b1 to reduce peak (larger b1 = MORE memory)",
+        "knob": (
+            "batch_scheme[1] — lower b1 to reduce peak (larger b1 = MORE memory). "
+            "HARD CEILING: b1 > batch_scheme[0] has no effect — TRED's convo loop "
+            "runs inside the raster loop, so the runtime caps b1 to b0 silently."
+        ),
         "tunable": True,
     },
     "chunksum_i": {

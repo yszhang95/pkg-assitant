@@ -15,37 +15,52 @@ pkg-assistant
 │   ├── cli.py, main.py                         # entry points
 │   ├── core/                                   # package-agnostic engine
 │   │   ├── hardware/    probe + schemas
-│   │   ├── planning/    estimator, resource_plan
+│   │   ├── planning/    estimator, retry_policy
 │   │   ├── runtime/     subprocess runner
 │   │   ├── logs/        regex parser
 │   │   ├── completion/  expected vs completed event diffing
-│   │   ├── safety/      (Phase 4) workspace, validator, approvals
-│   │   └── utils/       json/yaml IO
+│   │   ├── safety/      validator (field-edit allow-list enforcement)
+│   │   └── utils/       json_io, paths
 │   ├── skills/                                 # the engine's skill machinery
 │   │   ├── manifest.py                         # SkillManifest pydantic model
 │   │   ├── schemas.py                          # InputManifest, ResourcePlan, ...
 │   │   ├── loader.py                           # discover skills/<name>/
 │   │   ├── runtime.py                          # Skill class (no per-package code)
 │   │   └── _schema_export.py                   # regenerate skill_schema.json
-│   └── llm/                                    # (Phase 3) provider abstraction
+│   ├── agent/                                  # LLM-driven conversational agent
+│   │   ├── catalog.py                          # discovers skills + reads SKILL.md frontmatter
+│   │   ├── prompt.py                           # builds the system prompt from the catalog
+│   │   ├── tools.py                            # tool definitions + dispatch (list_skills, plan,
+│   │   │                                       #   execute, diagnose, apply_suggestion, …)
+│   │   ├── loop.py                             # AgentSession: stateful message loop, tool rounds,
+│   │   │                                       #   JSONL transcript logging
+│   │   ├── client.py                           # LLMClient protocol + OpenAI adapter
+│   │   │                                       #   (OPENAI_API_KEY / OPENAI_MODEL / OPENAI_BASE_URL)
+│   │   └── chat_cli.py                         # `chat` (REPL) and `ask` (one-shot) CLI commands
+│   └── llm/                                    # provider abstraction stubs
+│       └── providers/
 │
 ├── skills/                                     # the actual Skills
 │   └── tred/                                   # FIRST skill
 │       ├── SKILL.md
 │       ├── skill.yaml                          # validated against agent_interface/skill_schema.json
-│       ├── scripts/probe_hdf5.py               # helper: HDF5 -> InputManifest JSON
+│       ├── scripts/
+│       │   ├── probe_hdf5.py                   # HDF5 -> InputManifest JSON
+│       │   ├── estimate_memory.py              # memory estimation helper
+│       │   ├── recommend_config.py             # config recommendation helper
+│       │   └── validate_shapes.py              # shape validation helper
 │       ├── templates/config.yaml.j2
 │       ├── log_patterns.yaml
 │       └── retry_rules.yaml
 │
 ├── agent_interface/skill_schema.json           # canonical JSON Schema (regenerated from pydantic)
-├── prompts/                                    # (Phase 3) LLM prompts
+├── prompts/                                    # LLM prompt stubs (reserved for future use)
 ├── workspaces/                                 # gitignored, per-skill runtime tree
 │   ├── packages/<skill>/                       # upstream package source (e.g. TRED checkout)
 │   ├── data/<skill>/                           # input data (recommended location)
 │   ├── runs/<skill>/                           # logs, reports, tmp, configs/generated
-│   └── logs/agent/                             # global chat-session transcripts
-└── tests/{core,skills}/
+│   └── logs/agent/                             # JSONL chat-session transcripts
+└── tests/{core,skills,agent,llm}/
 ```
 
 ## Adding a package = adding a Skill
@@ -98,10 +113,10 @@ A directory is a skill iff it contains a valid `skill.yaml`.
 - **LLM must NEVER** run shell commands, touch the filesystem, generate
   executable Python, or write paths outside `workspaces/`.
 - **Allowed fields for LLM-suggested edits** are declared per skill in
-  `skill.yaml -> config.allowed_fields`. The action validator
-  (Phase 4) rejects edits to any other field.
-- **All LLM actions** flow through: schema validation → action validator
-  → user approval → apply.
+  `skill.yaml -> config.allowed_fields`. `core/safety/validator.py`
+  (`validate_suggestion`) rejects edits to any other field.
+- **All LLM actions** flow through: schema validation → `validate_suggestion`
+  → (Phase 4 pending: user approval UI) → apply.
 - **Workspace restriction:** the runner never writes outside
   `workspaces/runs/<skill>/`.
 - **Retry order:** deterministic `retry_rules.yaml` is consulted first;
@@ -127,17 +142,23 @@ pkg-assistant plan      --skill <name> --input <path>
 pkg-assistant test      --skill <name> --config <cfg.yaml> --input <path>
 pkg-assistant run       --skill <name> --config <cfg.yaml> --input <path>
 pkg-assistant check     --skill <name> --log <log>
+pkg-assistant chat      [--model <m>] [--workspace <path>]   # interactive LLM REPL
+pkg-assistant ask <msg> [--model <m>] [--workspace <path>]   # one-shot LLM query
 ```
+
+The `chat` and `ask` commands require `OPENAI_API_KEY`. The model defaults to
+`gpt-5.4-nano` but can be overridden via `--model` or `OPENAI_MODEL`. A
+compatible OpenAI-API-compatible endpoint can be set with `OPENAI_BASE_URL`.
 
 ## Development phases
 
-| Phase | Scope |
-|-------|-------|
-| 1 | Deterministic core + Skill format + TRED skill (probe, estimator, generator, runner, log parser, completion checker) |
-| 2 | `retry_rules.yaml` consumer + retry policy executor |
-| 3 | LLM failure analyzer (OpenAI gpt-5.4-nano default), structured JSON output |
-| 4 | Safety layer: action validation, approval flow, `workspaces/` enforcement |
-| 5 | Skill packaging polish: SKILL.md activation hints, tool_manifest.json |
-| 6 | Optional FastAPI layer + dashboard |
+| Phase | Scope | Status |
+|-------|-------|--------|
+| 1 | Deterministic core + Skill format + TRED skill (probe, estimator, generator, runner, log parser, completion checker) | complete |
+| 2 | `retry_rules.yaml` consumer + retry policy executor (`core/planning/retry_policy.py`) | complete |
+| 3 | LLM agent layer: OpenAI tool-use loop, `chat`/`ask` CLI, JSONL transcripts | complete |
+| 4 | Safety layer: field-edit allow-list validator (`core/safety/validator.py`); workspace path enforcer + approval UI | partial (validator done; enforcer/approvals pending) |
+| 5 | Skill packaging polish: SKILL.md activation hints, tool_manifest.json | not started |
+| 6 | Optional FastAPI layer + dashboard | not started |
 
-Current phase: **1 (complete; skill-based architecture)**.
+Current phase: **4 (in progress)**.
