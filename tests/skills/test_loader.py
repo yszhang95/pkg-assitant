@@ -15,7 +15,7 @@ def test_load_tred_returns_skill():
     sk = skill_loader.load("tred")
     assert isinstance(sk, Skill)
     assert sk.name == "tred"
-    assert "batch_size" in sk.allowed_config_fields
+    assert "batch_scheme" in sk.allowed_config_fields
 
 
 def test_load_unknown_skill_raises():

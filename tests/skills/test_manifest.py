@@ -70,7 +70,7 @@ def test_real_tred_skill_validates():
     assert m.input.kind is InputKind.HDF5
     assert m.input.helper == "scripts/probe_hdf5.py"
     assert m.estimation.max_batch_size == 4
-    assert "batch_size" in m.config.allowed_fields
+    assert "batch_scheme" in m.config.allowed_fields
 
 
 def test_exported_json_schema_matches_model():

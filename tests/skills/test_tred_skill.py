@@ -63,7 +63,15 @@ def test_render_config_uses_template(tred: Skill, synthetic_hdf5: Path, hw: Hard
 def test_build_command_full_run(tred: Skill, tmp_path: Path):
     cfg, inp, out = tmp_path / "c.yaml", tmp_path / "in.hdf5", tmp_path / "o.npz"
     cmd = tred.build_command(cfg, inp, out)
-    assert cmd == ["uv", "run", "tred", "-c", str(cfg), "fullsim", "-i", str(inp), "-o", str(out)]
+    # Skill ships its own TRED checkout at workspaces/packages/tred/;
+    # the command template uses `uv run --project ...` so the engine
+    # doesn't need TRED installed in its own venv.
+    assert cmd == [
+        "uv", "run", "--project", "workspaces/packages/tred",
+        "--group", "ndlar",
+        "tred",
+        "-c", str(cfg), "fullsim", "-i", str(inp), "-o", str(out),
+    ]
 
 
 def test_build_command_with_event_appends_flag(tred: Skill, tmp_path: Path):

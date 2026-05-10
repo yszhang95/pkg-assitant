@@ -31,3 +31,32 @@
   error_class: progress
   severity: info
   captures: [event_id]
+
+# Shape-constraint violations raised by tred.plots.graph_effq._validate_shapes.
+# Every match maps to error_class=shape_mismatch so retry_rules.yaml and
+# the LLM diagnose path treat them uniformly. Captures keep enough detail
+# (axis index, offending value, reference value) for the agent to propose
+# a concrete fix without re-parsing the line.
+- name: convo_lacing_mismatch
+  pattern: 'convo_o_shape\[(?P<axis>\d+)\]=(?P<value>\d+)\s+must be a multiple of lacing\[\d+\]=(?P<lacing>\d+)'
+  error_class: shape_mismatch
+  severity: error
+  captures: [axis, value, lacing]
+
+- name: chunksum_chunk_divides
+  pattern: 'chunksum_i_shape\[(?P<axis>\d+)\]=(?P<value>\d+)\s+must divide chunk_shape\[\d+\]=(?P<chunk>\d+)'
+  error_class: shape_mismatch
+  severity: error
+  captures: [axis, value, chunk]
+
+- name: chunksum_convo_divides
+  pattern: 'chunksum_i_shape\[(?P<axis>\d+)\]=(?P<value>\d+)\s+must divide convo_o_shape\[\d+\]=(?P<convo>\d+)'
+  error_class: shape_mismatch
+  severity: error
+  captures: [axis, value, convo]
+
+- name: twindow_readout_divides
+  pattern: 'twindow_max=(?P<twindow>\d+)\s+must be divisible by chunksum_readout_shape\[-1\]=(?P<readout>\d+)'
+  error_class: shape_mismatch
+  severity: error
+  captures: [twindow, readout]

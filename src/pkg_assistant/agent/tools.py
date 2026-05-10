@@ -252,15 +252,108 @@ def _apply_suggestion(deps: ToolDeps, args: dict) -> dict:
     import yaml
     from pkg_assistant.skills.schemas import ResourcePlan
     base = yaml.safe_load(config_path.read_text()) or {}
+    # 'runtime' block is present in template-rendered configs; absent in flat
+    # configs written by recommend_config.py (which uses its own yaml.dump).
     runtime = dict(base.get("runtime") or {})
+    # Inherit device from existing config so "auto" never reaches the YAML —
+    # TRED passes device directly to torch.device() which rejects "auto".
+    existing_device = base.get("device") or (base.get("runtime") or {}).get("device")
+    if existing_device and existing_device != "auto":
+        runtime.setdefault("device", existing_device)
+
+    # Preserve all non-runtime top-level keys written by recommend_config.py
+    # (response_path, module_yaml, tile_yaml, noise, shapes, batch_scheme …).
+    plan_keys = set(ResourcePlan.model_fields.keys()) | {"runtime", "device"}
+    preserved = {k: v for k, v in base.items() if k not in plan_keys}
+
+    # Route each edit: ResourcePlan fields update the runtime block;
+    # skill-specific top-level fields (e.g. batch_scheme) update the flat
+    # YAML preserved section so they reach the skill config as-is.
     for edit in suggestion.edits:
-        runtime[edit.field] = edit.value
+        if edit.field in ResourcePlan.model_fields:
+            runtime[edit.field] = edit.value
+        else:
+            preserved[edit.field] = edit.value
+
     try:
         plan = ResourcePlan.model_validate(runtime)
     except Exception as e:
         return _err(f"invalid plan after edits: {e}")
-    sk.render_config(plan, {}, config_path)
+    sk.render_config(plan, preserved, config_path)
     return _ok(applied=True, edits=[e.model_dump() for e in suggestion.edits], config_path=str(config_path))
+
+
+def _recommend_config(deps: ToolDeps, args: dict) -> dict:
+    """Subprocess-invoke a skill's `recommend_config.py` if it ships one.
+
+    The skill's helper does the actual work — auto-discovery of
+    geometry / response / GPU, FFT-friendly shape derivation, batch
+    tuning, and event_list filtering — and writes a complete
+    config.yaml. The agent's job is just to forward the user's inputs
+    and surface the helper's output.
+
+    For TRED, the helper lives at
+    skills/tred/scripts/recommend_config.py.  Other skills can ship
+    their own `recommend_config.py` under the same path.
+    """
+    import subprocess
+    import sys as _sys
+
+    name = args["skill"]
+    try:
+        sk = skill_loader.load(name)
+    except Exception as e:
+        return _err(f"{type(e).__name__}: {e}")
+
+    helper = sk.skill_dir / "scripts" / "recommend_config.py"
+    if not helper.is_file():
+        return _err(
+            f"skill {name!r} does not ship scripts/recommend_config.py; "
+            f"use the `plan` tool instead.",
+            helper_path=str(helper),
+        )
+
+    paths = runs_for(deps.workspace, sk.name)
+    out_path = Path(args.get("config_path") or paths.configs / "config.yaml")
+    report_path = Path(args.get("report_path") or paths.reports / "recommend.json")
+
+    cmd: list[str] = [_sys.executable, str(helper),
+                      "--in", str(args["input_path"]),
+                      "--output", str(out_path),
+                      "--report", str(report_path)]
+    if args.get("module_yaml"):
+        cmd += ["--module-yaml", str(args["module_yaml"])]
+    if args.get("tile_yaml"):
+        cmd += ["--tile-yaml", str(args["tile_yaml"])]
+    if args.get("response"):
+        cmd += ["--response", str(args["response"])]
+    if args.get("gpu_bytes") is not None:
+        cmd += ["--gpu-bytes", str(int(args["gpu_bytes"]))]
+    for field, flag in (("uncorr_noise_e", "--uncorr-noise"),
+                        ("thres_noise_e",  "--thres-noise"),
+                        ("reset_noise_e",  "--reset-noise"),
+                        ("threshold_e",    "--threshold")):
+        if args.get(field) is not None:
+            cmd += [flag, str(float(args[field]))]
+    if args.get("event_list"):
+        cmd += ["--event-list", ",".join(str(x) for x in args["event_list"])]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        return _err(f"recommend_config invocation failed: {e}")
+
+    payload: dict[str, Any] = {
+        "config_path": str(out_path) if out_path.exists() else None,
+        "report_path": str(report_path) if report_path.exists() else None,
+        "stdout_tail": "\n".join(result.stdout.splitlines()[-15:]),
+        "stderr_tail": "\n".join(result.stderr.splitlines()[-25:]),
+        "return_code": result.returncode,
+    }
+    if result.returncode != 0:
+        return _err("recommend_config exited non-zero; see stderr_tail",
+                    **payload)
+    return _ok(**payload)
 
 
 # ----------------------------------------------------------- tool registry
@@ -270,6 +363,7 @@ DISPATCH: dict[str, Callable[[ToolDeps, dict], dict]] = {
     "describe_skill": _describe_skill,
     "get_hardware": _get_hardware,
     "plan": _plan,
+    "recommend_config": _recommend_config,
     "test": _test,
     "run": _run,
     "check": _check,
@@ -306,10 +400,27 @@ def build_tool_specs(catalog: list[CatalogEntry]) -> list[dict]:
            {"skill": _skill_param()}, ["skill"]),
         fn("get_hardware", "Probe and return the local hardware (CPUs, RAM, GPUs).", {}, []),
         fn("plan",
-           "Probe the input file and hardware, estimate resources, and render a config.yaml. Returns the path to the config and the plan.",
+           "Probe the input file and hardware, estimate resources, and render a config.yaml using the engine's flat estimator. Use `recommend_config` instead when the skill ships its own recommender (e.g. tred) — the recommender does FFT-aware shape derivation, batch tuning, and event_list filtering that `plan` cannot.",
            {"skill": _skill_param(),
             "input_path": {"type": "string", "description": "Path to the package's input file."},
             "base_config_path": {"type": "string", "description": "Optional YAML to merge into the rendered config."}},
+           ["skill", "input_path"]),
+        fn("recommend_config",
+           "Invoke the skill's own `scripts/recommend_config.py` helper to compose a complete, validated config.yaml from input + auto-discovered geometry/response/GPU + per-event memory analysis. Prefer this over `plan` for skills that ship the helper (TRED does). Returns the rendered config path plus the helper's stdout/stderr tails (which include the exact `tred ...` run command and per-stage memory verdicts).",
+           {"skill": _skill_param(),
+            "input_path": {"type": "string", "description": "Path to the input HDF5."},
+            "config_path": {"type": "string", "description": "Output config YAML path; defaults to workspaces/runs/<skill>/configs/generated/config.yaml."},
+            "report_path": {"type": "string", "description": "Output JSON report path; defaults to workspaces/runs/<skill>/reports/recommend.json."},
+            "module_yaml": {"type": "string", "description": "Detector module YAML (auto-discovered if omitted)."},
+            "tile_yaml": {"type": "string", "description": "Tile-layout YAML (auto-discovered if omitted)."},
+            "response": {"type": "string", "description": "Response NPZ (auto-discovered from input dir if omitted)."},
+            "gpu_bytes": {"type": "integer", "description": "GPU budget in bytes; auto-detected when omitted."},
+            "uncorr_noise_e": {"type": "number", "description": "Uncorrelated noise sigma in electrons (the YAML stores it as ke-, divided by 1000)."},
+            "thres_noise_e":  {"type": "number", "description": "Threshold/discriminator noise sigma in electrons."},
+            "reset_noise_e":  {"type": "number", "description": "Reset noise sigma in electrons."},
+            "threshold_e":    {"type": "number", "description": "Hit threshold in electrons."},
+            "event_list":     {"type": "array", "items": {"type": "integer"},
+                               "description": "Optional explicit event IDs to write into event_list:; otherwise the helper auto-filters by GPU budget."}},
            ["skill", "input_path"]),
         fn("test",
            "Run the package on a single event (largest by default). Auto-retries once if the failure matches a known retry rule. Returns success flag and per-attempt results.",

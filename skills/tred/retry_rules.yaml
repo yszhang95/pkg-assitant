@@ -1,11 +1,10 @@
-cuda_oom:
-  - op: scale
-    field: batch_size
-    factor: 0.5
-    min: 1
-  - op: set
-    field: precision
-    value: fp16
+# TRED OOM is controlled by batch_scheme: [raster_chunk, convo_chunk].
+# batch_size and precision live only in the engine's 'runtime:' block and
+# are NEVER read by tred.plots.graph_effq — they have no effect on GPU memory.
+# batch_scheme is a list, which the generic scale/set ops cannot target by
+# index, so we surface cuda_oom to the agent (empty actions) and let it
+# propose a concrete batch_scheme reduction and/or event_list filter.
+cuda_oom: []
 
 cpu_memory:
   - op: scale
@@ -23,3 +22,9 @@ cuda_error:
   - op: set
     field: device
     value: cpu
+
+# Shape mismatches need axis-specific divisibility fixes that the
+# generic scale/set ops can't express. Listing the class with no actions
+# surfaces it to the agent's diagnose tool while explicitly opting out of
+# auto-retry — the LLM proposes concrete shape edits that the user applies.
+shape_mismatch: []

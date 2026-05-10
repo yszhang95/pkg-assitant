@@ -11,22 +11,65 @@ input:
   helper: scripts/probe_hdf5.py
 
 command:
+  # The skill ships TRED as a checked-out uv-managed package at
+  # `workspaces/packages/tred/`. `uv run --project <path> tred ...`
+  # auto-creates the venv on first invocation and runs the CLI from
+  # there, so the engine doesn't need TRED installed in its own venv.
+  # Override the path or skip --project if TRED is on PATH globally.
   template:
-    ["uv", "run", "tred", "-c", "{config}", "fullsim", "-i", "{input}", "-o", "{output}"]
+    - uv
+    - run
+    - --project
+    - workspaces/packages/tred
+    - --group
+    - ndlar
+    - tred
+    - -c
+    - "{config}"
+    - fullsim
+    - -i
+    - "{input}"
+    - -o
+    - "{output}"
   event_flag: ["--event", "{event_id}"]
 
 config:
   template: templates/config.yaml.j2
   allowed_fields:
-    - batch_size
-    - precision
+    # Engine-only knobs (live in 'runtime:' block, NOT read by TRED).
+    # Mutated by the engine's retry logic; do NOT suggest these for OOM.
     - num_workers
     - gpu_memory_ratio
     - timeout_s
     - cache_size
     - device
+    # TRED top-level YAML fields (read by tred.plots.graph_effq.fullsim).
+    # OOM: reduce batch_scheme. Shapes: see _validate_shapes constraints.
+    - convo_o_shape
+    - chunksum_i_shape
+    - chunksum_readout_shape
+    - twindow_max
+    - npixpersuper
+    - ntickperslice
+    # batch_scheme: [raster_chunk, convo_chunk]. Read at graph_effq.py:718.
+    # batch_scheme[0] sizes the raster/chunksum_q intermediate (effq stage);
+    # batch_scheme[1] sets the convo iteration chunk and trades convo memory
+    # against iteration count. This is the primary OOM lever for TRED.
+    - batch_scheme
+    # Geometry / response paths users typically override per dataset.
+    - module_yaml
+    - tile_yaml
+    - response_path
 
 estimation:
+  # Engine-level flat estimator (size_metric * feature_dim * bytes_per_value
+  # * overhead_factor). Fast but coarse; use as the upper bound on
+  # batch_size at plan-time. For an accurate stage-aware preflight, run
+  #   skills/tred/scripts/estimate_memory.py
+  # which reports per-stage bytes (effq, chunksum_q, convo, chunksum_i,
+  # chunksum_readout), peak per event, and `--gpu-bytes`-driven
+  # recommendations whose `field` names match `config.allowed_fields`
+  # below so the agent can pipe them through `apply_suggestion`.
   bytes_per_value: 4        # float32 voxels
   feature_dim: 1
   overhead_factor: 8.0      # PyTorch activations + scratch
