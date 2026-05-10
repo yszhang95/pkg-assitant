@@ -342,10 +342,17 @@ def stage_bytes(
     n_t_effq = N_T_STEP_MAX + 2 * K_SIGMA * SIGMA_DL_TICKS  # 50 + 60 = 110
 
     # Stage 1 — effq (qblock from raster; torch.float64, 8 B).
-    # Peak arises inside eval_qeff where the intermediate tensor is
-    # (b0, prod(npoints), n_yz, n_yz, n_t_effq) before the conv3d sum.
+    # Peak arises inside eval_qeff (raster/steps.py:765-769) at the
+    # torch.where(mask, eval_qmodel(qpoint), eval_qmodel(qline)) call.
+    # Python eagerly evaluates both branches, so at the torch.where call
+    # four tensors of shape (b0, *npoints, *universal_shape) coexist:
+    #   [1] torch.zeros output (still referenced by 'charge')
+    #   [2] eval_qmodel(qpoint) result
+    #   [3] eval_qmodel(qline) result
+    #   [4] torch.where output
+    # Peak = 4 × base, where base = b0 * prod(npoints) * n_yz^2 * n_t_effq * 8B.
     effq_elems = (nimpsuper ** (VDIM - 1)) * n_t_effq * _prod(npoints) * b0
-    effq_B = effq_elems * 8
+    effq_B = effq_elems * 8 * 4
 
     # Stage 2 — chunksum_q (signal block after ChunkSum; torch.float64).
     # ChunkSum collapses qblock into chunks of shape chunk_shape;
