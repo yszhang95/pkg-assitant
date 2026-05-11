@@ -4,8 +4,9 @@ import json
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Generator
 
 import yaml
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
@@ -156,6 +157,29 @@ class Skill:
                 ids.append(eid)
                 seen.add(eid)
         return ids
+
+    # ---------------- test helpers ----------------
+    @contextmanager
+    def single_event_config(
+        self, config_path: Path, event_id: str
+    ) -> Generator[Path, None, None]:
+        """Yield a temp config path with event_list set to [int(event_id)].
+
+        The temp file lives next to the original so relative paths inside
+        the config remain valid. It is deleted on exit regardless of outcome.
+        """
+        base = yaml.safe_load(config_path.read_text()) or {}
+        base["event_list"] = [int(event_id)]
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            suffix=".yaml", dir=config_path.parent, prefix="_test_"
+        )
+        tmp = Path(tmp_name)
+        try:
+            with open(tmp_fd, "w") as f:
+                yaml.dump(base, f, default_flow_style=None, allow_unicode=True)
+            yield tmp
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ---------------- retry ----------------
     def retry_rules(self) -> dict[str, Any]:

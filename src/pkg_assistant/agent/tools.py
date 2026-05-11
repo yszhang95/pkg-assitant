@@ -5,11 +5,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import os
+import time
+
 from pkg_assistant.core.completion.checker import check as completion_check
 from pkg_assistant.core.hardware.probe import probe_hardware
 from pkg_assistant.core.logs.parser import parse_log
 from pkg_assistant.core.planning.retry_policy import apply_for_error_class
-from pkg_assistant.core.runtime.runner import run as run_subprocess
+from pkg_assistant.core.runtime.runner import run as run_subprocess, run_background
 from pkg_assistant.core.safety.validator import (
     Suggestion,
     ValidationError,
@@ -124,16 +127,90 @@ def _plan(deps: ToolDeps, args: dict) -> dict:
     )
 
 
-def _execute(
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _launch(
     deps: ToolDeps,
     args: dict,
     log_name: str,
+    config_path: Path,
+    event_id: str | None = None,
 ) -> dict:
-    """Shared body for `test` and `run`. Auto-retries once on known error."""
+    """Launch a background job; return immediately with job metadata."""
     name = args["skill"]
-    config = Path(args["config_path"])
+    try:
+        sk = skill_loader.load(name)
+    except KeyError as e:
+        return _err(str(e))
+
     input_path = Path(_clean_path(args["input_path"]))
+    paths = runs_for(deps.workspace, sk.name)
+    paths.ensure()
+    output = Path(args.get("output_path") or paths.tmp / f"{log_name}_output.npz")
+    log = Path(args.get("log_path") or paths.logs / f"{log_name}.log")
+    job_file = paths.jobs / f"{log_name}-latest.json"
+
+    cmd = sk.build_command(config_path, input_path, output)
+    extra = {"skill": name, "log_name": log_name}
+    if event_id:
+        extra["event_id"] = event_id
+
+    job = run_background(cmd, log_path=log, job_file=job_file, extra=extra)
+
+    return _ok(
+        launched=True,
+        job_id=job.job_id,
+        pid=job.pid,
+        log_path=str(log),
+        job_file=str(job_file),
+        event_id=event_id,
+        message=(
+            f"Job launched (pid={job.pid}). "
+            f"Call poll_job to check progress. Log: {log}"
+        ),
+    )
+
+
+def _test(deps: ToolDeps, args: dict) -> dict:
+    name = args["skill"]
+    try:
+        sk = skill_loader.load(name)
+    except KeyError as e:
+        return _err(str(e))
+
     event_id = args.get("event_id")
+    if not event_id:
+        try:
+            manifest = sk.probe_inputs(Path(_clean_path(args["input_path"])))
+            event_id = manifest.largest_event.event_id
+        except Exception as e:
+            return _err(f"failed to probe inputs for largest event: {e}")
+
+    config = Path(args["config_path"])
+    with sk.single_event_config(config, event_id) as test_cfg:
+        # Copy temp config to a stable location so it persists after the context exits.
+        import shutil
+        stable_cfg = config.parent / "_active_test_config.yaml"
+        shutil.copy2(test_cfg, stable_cfg)
+
+    return _launch(deps, args, log_name="test", config_path=stable_cfg, event_id=event_id)
+
+
+def _run(deps: ToolDeps, args: dict) -> dict:
+    config = Path(args["config_path"])
+    return _launch(deps, args, log_name="run", config_path=config)
+
+
+def _poll_job(deps: ToolDeps, args: dict) -> dict:
+    """Check status of a background test/run job."""
+    name = args["skill"]
+    log_name = args.get("log_name", "test")
 
     try:
         sk = skill_loader.load(name)
@@ -141,65 +218,43 @@ def _execute(
         return _err(str(e))
 
     paths = runs_for(deps.workspace, sk.name)
-    paths.ensure()
-    output = Path(args.get("output_path") or paths.tmp / f"{log_name}_output.npz")
-    log = Path(args.get("log_path") or paths.logs / f"{log_name}.log")
+    job_file = Path(args.get("job_file") or paths.jobs / f"{log_name}-latest.json")
 
-    cmd = sk.build_command(config, input_path, output, event_id=event_id)
-    result = run_subprocess(cmd, log_path=log)
-    attempts = [{"return_code": result.return_code, "duration_s": result.duration_s, "log": str(log)}]
-    if result.success:
-        return _ok(success=True, attempts=attempts, log_path=str(log))
+    if not job_file.exists():
+        return _err(f"no job file found at {job_file}")
 
-    # Parse log, look up retry rule, try once more.
-    report = parse_log(log, sk.log_patterns())
-    error_class = report.first_error_class
-    retried = False
-    if error_class:
-        rules = sk.retry_rules()
-        import yaml
-        # Read base config so we can mutate + re-render.
-        base = yaml.safe_load(config.read_text()) or {}
-        # The plan that produced the current config isn't directly persisted in
-        # the config file (template hides it); the retry policy mutates a fresh
-        # plan we synthesize from the runtime block.
-        from pkg_assistant.skills.schemas import ResourcePlan
-        try:
-            current_plan = ResourcePlan.model_validate(base.get("runtime", {}))
-        except Exception:
-            current_plan = ResourcePlan()
-        new_plan = apply_for_error_class(current_plan, error_class, rules)
-        if new_plan is not None:
-            # Preserve all non-runtime top-level keys (e.g. TRED-specific
-            # params from recommend_config: module_yaml, convo_o_shape, ...).
-            _plan_keys = set(ResourcePlan.model_fields.keys()) | {"runtime", "device"}
-            _preserved = {k: v for k, v in base.items() if k not in _plan_keys}
-            sk.render_config(new_plan, _preserved, config)
-            retry_log = log.with_name(log.stem + ".retry.log")
-            cmd2 = sk.build_command(config, input_path, output, event_id=event_id)
-            result2 = run_subprocess(cmd2, log_path=retry_log)
-            attempts.append({"return_code": result2.return_code, "duration_s": result2.duration_s, "log": str(retry_log), "rule_applied": error_class})
-            retried = True
-            if result2.success:
-                return _ok(success=True, attempts=attempts, log_path=str(retry_log))
-            log = retry_log
+    job = json.loads(job_file.read_text())
+    pid = job["pid"]
+    log_path = Path(job["log_path"])
+    started_at = job.get("started_at", 0)
+    elapsed = round(time.time() - started_at, 1)
 
-    return _ok(
-        success=False,
-        attempts=attempts,
-        log_path=str(log),
-        error_class=error_class,
-        retry_applied=retried,
-        error_excerpt=[m.line for m in report.matches if m.severity == "error"][:5],
+    running = _is_running(pid)
+
+    log_tail: list[str] = []
+    if log_path.exists():
+        lines = log_path.read_text(errors="replace").splitlines()
+        log_tail = lines[-25:]
+
+    result = _ok(
+        job_id=job.get("job_id"),
+        pid=pid,
+        running=running,
+        elapsed_s=elapsed,
+        event_id=job.get("event_id"),
+        log_path=str(log_path),
+        log_tail=log_tail,
     )
 
+    if not running:
+        # Infer exit status from the last log line or file presence.
+        last_lines = " ".join(log_tail[-5:]).lower()
+        if "error" in last_lines or "traceback" in last_lines:
+            result["finished_status"] = "failed"
+        else:
+            result["finished_status"] = "completed_or_killed"
 
-def _test(deps: ToolDeps, args: dict) -> dict:
-    return _execute(deps, args, log_name="test")
-
-
-def _run(deps: ToolDeps, args: dict) -> dict:
-    return _execute(deps, args, log_name="run")
+    return result
 
 
 def _check(deps: ToolDeps, args: dict) -> dict:
@@ -429,6 +484,7 @@ DISPATCH: dict[str, Callable[[ToolDeps, dict], dict]] = {
     "recommend_config": _recommend_config,
     "test": _test,
     "run": _run,
+    "poll_job": _poll_job,
     "check": _check,
     "diagnose": _diagnose,
     "apply_suggestion": _apply_suggestion,
@@ -486,18 +542,24 @@ def build_tool_specs(catalog: list[CatalogEntry]) -> list[dict]:
                                "description": "Optional explicit event IDs to write into event_list:; otherwise the helper auto-filters by GPU budget."}},
            ["skill", "input_path"]),
         fn("test",
-           "Run the package on a single event (largest by default). Auto-retries once if the failure matches a known retry rule. Returns success flag and per-attempt results.",
+           "Launch a background test on a single event (largest by default). Returns immediately with pid/job_id — the process runs in the background. Always tell the user which event_id is being tested and that they can ask for status. Use poll_job to track progress.",
            {"skill": _skill_param(),
             "config_path": {"type": "string"},
             "input_path": {"type": "string"},
-            "event_id": {"type": "string", "description": "Specific event to run; omit for largest."}},
+            "event_id": {"type": "string", "description": "Specific event to test; omit to use the largest event."}},
            ["skill", "config_path", "input_path"]),
         fn("run",
-           "Run the full job. Auto-retries once on known errors.",
+           "Launch the full job in the background. Returns immediately with pid/job_id. Use poll_job to track progress.",
            {"skill": _skill_param(),
             "config_path": {"type": "string"},
             "input_path": {"type": "string"}},
            ["skill", "config_path", "input_path"]),
+        fn("poll_job",
+           "Check the status of a running or recently finished background job. Returns: running (bool), elapsed_s, event_id, last 25 log lines, finished_status (if done). Call this whenever the user asks for progress, status, or whether the job is done.",
+           {"skill": _skill_param(),
+            "log_name": {"type": "string", "enum": ["test", "run"], "description": "Which job to poll — 'test' or 'run'. Default: 'test'."},
+            "job_file": {"type": "string", "description": "Path to job JSON; omit to use the latest test/run job."}},
+           ["skill"]),
         fn("check",
            "Compare expected vs completed event IDs from a run log.",
            {"skill": _skill_param(),

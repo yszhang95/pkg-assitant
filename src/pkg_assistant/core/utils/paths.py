@@ -27,9 +27,10 @@ class RunPaths:
     reports: Path
     tmp: Path
     configs: Path  # workspaces/runs/<skill>/configs/generated
+    jobs: Path     # workspaces/runs/<skill>/jobs — background job JSON files
 
     def ensure(self) -> None:
-        for p in (self.logs, self.reports, self.tmp, self.configs):
+        for p in (self.logs, self.reports, self.tmp, self.configs, self.jobs):
             p.mkdir(parents=True, exist_ok=True)
 
 
@@ -41,6 +42,7 @@ def runs_for(workspace: Path, skill: str) -> RunPaths:
         reports=root / "reports",
         tmp=root / "tmp",
         configs=root / "configs/generated",
+        jobs=root / "jobs",
     )
 
 

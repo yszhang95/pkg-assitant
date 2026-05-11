@@ -117,9 +117,11 @@ def test(
 
     manifest = sk.probe_inputs(input)
     eid = event_id or manifest.largest_event.event_id
-    cmd = sk.build_command(config, input, output, event_id=eid)
-    console.print(f"[cyan]Test command:[/cyan] {' '.join(cmd)}")
-    result = run_subprocess(cmd, log_path=log)
+    with sk.single_event_config(config, eid) as test_cfg:
+        cmd = sk.build_command(test_cfg, input, output)
+        console.print(f"[cyan]Test command:[/cyan] {' '.join(cmd)}")
+        console.print(f"[cyan]Test event:[/cyan] {eid} (via event_list in temp config)")
+        result = run_subprocess(cmd, log_path=log)
     if result.success:
         console.print(f"[green]Test passed[/green] in {result.duration_s:.1f}s; log: {result.log_path}")
     else:
