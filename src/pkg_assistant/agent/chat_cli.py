@@ -10,7 +10,7 @@ from rich.markdown import Markdown
 
 from . import loop as loop_mod
 from .client import make_openai_client
-from .tools import ToolDeps
+from .tools import ToolDeps, cleanup_background_jobs
 
 console = Console()
 
@@ -40,24 +40,29 @@ def chat(
     _check_key()
     session = _make_session(model, log, workspace)
     console.print("[bold]pkg-assistant chat[/bold] — Ctrl-D or 'exit' to quit.\n")
-    while True:
-        try:
-            user = console.input("[bold cyan]you›[/bold cyan] ").strip()
-        except (EOFError, KeyboardInterrupt):
+    try:
+        while True:
+            try:
+                user = console.input("[bold cyan]you›[/bold cyan] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                return
+            if not user:
+                continue
+            if user.lower() in {"exit", "quit", ":q"}:
+                return
+            try:
+                reply = session.send(user)
+            except Exception as e:
+                console.print(f"[red]error:[/red] {type(e).__name__}: {e}")
+                continue
             console.print()
-            return
-        if not user:
-            continue
-        if user.lower() in {"exit", "quit", ":q"}:
-            return
-        try:
-            reply = session.send(user)
-        except Exception as e:
-            console.print(f"[red]error:[/red] {type(e).__name__}: {e}")
-            continue
-        console.print()
-        console.print(Markdown(reply or "_(empty response)_"))
-        console.print()
+            console.print(Markdown(reply or "_(empty response)_"))
+            console.print()
+    finally:
+        pids = cleanup_background_jobs(session.deps)
+        if pids:
+            console.print(f"[dim]Terminated background job(s): {pids}[/dim]")
 
 
 def ask(

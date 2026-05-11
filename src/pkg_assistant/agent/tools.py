@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import os
+import signal
 import time
 
 from pkg_assistant.core.completion.checker import check as completion_check
@@ -36,6 +37,7 @@ class ToolDeps:
     dispatch time via :func:`pkg_assistant.core.utils.paths.runs_for`.
     """
     workspace: Path
+    background_pids: list[int] = field(default_factory=list)
 
 
 def _ok(**kw: Any) -> dict:
@@ -162,6 +164,7 @@ def _launch(
         extra["event_id"] = event_id
 
     job = run_background(cmd, log_path=log, job_file=job_file, extra=extra)
+    deps.background_pids.append(job.pid)
 
     return _ok(
         launched=True,
@@ -255,6 +258,19 @@ def _poll_job(deps: ToolDeps, args: dict) -> dict:
             result["finished_status"] = "completed_or_killed"
 
     return result
+
+
+def cleanup_background_jobs(deps: ToolDeps) -> list[int]:
+    """Send SIGTERM to all background PIDs still running. Return terminated PIDs."""
+    terminated = []
+    for pid in deps.background_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            terminated.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass  # already gone
+    deps.background_pids.clear()
+    return terminated
 
 
 def _check(deps: ToolDeps, args: dict) -> dict:

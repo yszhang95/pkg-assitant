@@ -97,7 +97,9 @@ def run_background(
         env=merged_env,
         stdout=logf,
         stderr=subprocess.STDOUT,
+        start_new_session=True,  # own session → immune to SIGHUP on terminal close
     )
+    logf.close()  # parent's copy no longer needed; child inherited its own fd
 
     started_at = time.time()
     descriptor: dict = {
