@@ -31,7 +31,7 @@ command:
     - "{input}"
     - -o
     - "{output}"
-  event_flag: ["--event", "{event_id}"]
+  # TRED has no per-event CLI flag; event filtering is via event_list: in config.yaml.
 
 config:
   template: templates/config.yaml.j2
