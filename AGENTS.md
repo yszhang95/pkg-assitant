@@ -34,8 +34,9 @@ pkg-assistant
 │   │   │                                       #   execute, diagnose, apply_suggestion, …)
 │   │   ├── loop.py                             # AgentSession: stateful message loop, tool rounds,
 │   │   │                                       #   JSONL transcript logging
-│   │   ├── client.py                           # LLMClient protocol + OpenAI adapter
-│   │   │                                       #   (OPENAI_API_KEY / OPENAI_MODEL / OPENAI_BASE_URL)
+│   │   ├── client.py                           # LLMClient protocol + OpenAI adapter + LiteLLM adapter
+│   │   │                                       #   openai: OPENAI_API_KEY / OPENAI_MODEL / OPENAI_BASE_URL
+│   │   │                                       #   litellm: LLM_MODEL / LLM_API_KEY / LLM_API_BASE (provider keys auto-read)
 │   │   └── chat_cli.py                         # `chat` (REPL) and `ask` (one-shot) CLI commands
 │   └── llm/                                    # provider abstraction stubs
 │       └── providers/
@@ -142,13 +143,19 @@ pkg-assistant plan      --skill <name> --input <path>
 pkg-assistant test      --skill <name> --config <cfg.yaml> --input <path>
 pkg-assistant run       --skill <name> --config <cfg.yaml> --input <path>
 pkg-assistant check     --skill <name> --log <log>
-pkg-assistant chat      [--model <m>] [--workspace <path>]   # interactive LLM REPL
-pkg-assistant ask <msg> [--model <m>] [--workspace <path>]   # one-shot LLM query
+pkg-assistant chat      [--model <m>] [--backend openai|litellm] [--workspace <path>]   # interactive LLM REPL
+pkg-assistant ask <msg> [--model <m>] [--backend openai|litellm] [--workspace <path>]   # one-shot LLM query
 ```
 
-The `chat` and `ask` commands require `OPENAI_API_KEY`. The model defaults to
-`gpt-5.4-nano` but can be overridden via `--model` or `OPENAI_MODEL`. A
-compatible OpenAI-API-compatible endpoint can be set with `OPENAI_BASE_URL`.
+Two backends are supported (default: `openai`):
+
+| Backend | Flag | Env vars | Default model |
+|---------|------|----------|---------------|
+| `openai` | `--backend openai` | `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` | `gpt-4o` |
+| `litellm` | `--backend litellm` | `LLM_MODEL` (or `OPENAI_MODEL`), `LLM_API_KEY`, `LLM_API_BASE`; provider keys (e.g. `ANTHROPIC_API_KEY`) are picked up automatically | `claude-sonnet-4-6` |
+
+With LiteLLM, prefix the model name with the provider to target non-OpenAI endpoints:
+`anthropic/claude-sonnet-4-6`, `vertex_ai/gemini-pro`, `openai/gpt-4o`, etc.
 
 ## Development phases
 

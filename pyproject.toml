@@ -19,6 +19,7 @@ dependencies = [
     "psutil>=5.9",
     "h5py>=3.10",
     "openai>=1.40",
+    "litellm>=1.0",
 ]
 
 [project.optional-dependencies]
