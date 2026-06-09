@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "tred": {
+      "command": "/home/yousen/projects/tred-assitant/.venv/bin/python",
+      "args": ["skills/tred/mcp_server.py"],
+      "env": {
+        "PYTHONPATH": "src",
+        "TRED_MCP_WORKSPACE": "workspaces"
+      }
+    }
+  }
+}
